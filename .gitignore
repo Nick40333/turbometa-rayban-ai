@@ -51,3 +51,6 @@ android/local.properties
 
 # OpenClaw reference (not part of this project)
 openclaw-ref/
+
+# Isolated implementation worktrees
+.worktrees/
