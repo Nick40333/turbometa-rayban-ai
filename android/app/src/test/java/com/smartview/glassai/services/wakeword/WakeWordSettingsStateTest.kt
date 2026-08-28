@@ -44,4 +44,18 @@ class WakeWordSettingsStateTest {
         assertEquals(1, clearCalls)
         assertEquals(1, markCompleteCalls)
     }
+
+    @Test
+    fun `process start clears stale actual listening status but preserves the desired setting`() {
+        val stale = WakeWordSettingsState(
+            desiredEnabled = true,
+            actualStatus = WakeWordListeningStatus.LISTENING,
+        )
+
+        val reconciled = stale.reconciledForProcessStart()
+
+        assertTrue(reconciled.desiredEnabled)
+        assertEquals(WakeWordListeningStatus.STOPPED, reconciled.actualStatus)
+        assertFalse(reconciled.isActivelyListening)
+    }
 }

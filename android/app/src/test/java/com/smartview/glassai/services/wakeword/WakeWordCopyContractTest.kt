@@ -33,6 +33,14 @@ class WakeWordCopyContractTest {
             androidRoot,
             "app/src/main/java/com/smartview/glassai/services/wakeword/WakeWordSettingsState.kt",
         ).readText()
+        val applicationSource = File(
+            androidRoot,
+            "app/src/main/java/com/smartview/glassai/TurboMetaApplication.kt",
+        ).readText()
+        val settingsSource = File(
+            androidRoot,
+            "app/src/main/java/com/smartview/glassai/ui/screens/SettingsScreen.kt",
+        ).readText()
         val productionSources = File(androidRoot, "app/src/main")
             .walkTopDown()
             .filter(File::isFile)
@@ -44,6 +52,17 @@ class WakeWordCopyContractTest {
         assertFalse(productionSources.contains("porcupine_access_key"))
         assertTrue(migrationSource.contains("porcupine_prefs"))
         assertTrue(migrationSource.contains("porcupine_access_key"))
+        assertTrue(applicationSource.contains("migrateLegacyWakeWordPreferences(this)"))
+        assertTrue(applicationSource.contains("reconcileWakeWordStatusForProcessStart(this)"))
+
+        val receiverRegistration = settingsSource.indexOf("context.registerReceiver(receiver, filter)")
+        val refreshAfterRegistration = settingsSource.indexOf(
+            "wakeWordSettingsState = readWakeWordSettingsState()",
+            startIndex = receiverRegistration,
+        )
+        assertTrue(receiverRegistration >= 0)
+        assertTrue(refreshAfterRegistration > receiverRegistration)
+        assertTrue(settingsSource.contains("onDispose { context.unregisterReceiver(receiver) }"))
     }
 
     private fun findAndroidRoot(): File {

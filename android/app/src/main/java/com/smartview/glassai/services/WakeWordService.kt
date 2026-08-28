@@ -29,7 +29,6 @@ import com.smartview.glassai.services.wakeword.WakeWordListeningStatus
 import com.smartview.glassai.services.wakeword.WAKE_WORD_ENABLED_KEY
 import com.smartview.glassai.services.wakeword.WAKE_WORD_PREFS_NAME
 import com.smartview.glassai.services.wakeword.WAKE_WORD_STATUS_KEY
-import com.smartview.glassai.services.wakeword.migrateLegacyWakeWordPreferences
 
 internal fun isTerminalQuickVisionStatus(status: String?): Boolean =
     status == "finished" || status == "error"
@@ -111,7 +110,6 @@ class WakeWordService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        migrateLegacyWakeWordPreferences(this)
         createNotificationChannel()
         registerQuickVisionStatusReceiver()
     }

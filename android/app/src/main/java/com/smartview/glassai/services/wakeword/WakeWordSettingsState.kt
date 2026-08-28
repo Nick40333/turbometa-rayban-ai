@@ -29,6 +29,9 @@ data class WakeWordSettingsState(
 
     fun withActualStatus(status: WakeWordListeningStatus): WakeWordSettingsState =
         copy(actualStatus = status)
+
+    fun reconciledForProcessStart(): WakeWordSettingsState =
+        withActualStatus(WakeWordListeningStatus.STOPPED)
 }
 
 internal fun migrateLegacyWakeWordPreferences(
@@ -59,4 +62,19 @@ internal fun migrateLegacyWakeWordPreferences(context: Context) {
                 .apply()
         },
     )
+}
+
+internal fun reconcileWakeWordStatusForProcessStart(context: Context) {
+    val preferences = context.getSharedPreferences(WAKE_WORD_PREFS_NAME, Context.MODE_PRIVATE)
+    val reconciledState = WakeWordSettingsState(
+        desiredEnabled = preferences.getBoolean(WAKE_WORD_ENABLED_KEY, false),
+        actualStatus = WakeWordListeningStatus.fromStored(
+            preferences.getString(WAKE_WORD_STATUS_KEY, null),
+        ),
+    ).reconciledForProcessStart()
+
+    preferences
+        .edit()
+        .putString(WAKE_WORD_STATUS_KEY, reconciledState.actualStatus.name)
+        .apply()
 }

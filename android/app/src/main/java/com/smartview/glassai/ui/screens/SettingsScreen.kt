@@ -53,7 +53,6 @@ import com.smartview.glassai.services.wakeword.WakeWordSettingsState
 import com.smartview.glassai.services.wakeword.WAKE_WORD_ENABLED_KEY
 import com.smartview.glassai.services.wakeword.WAKE_WORD_PREFS_NAME
 import com.smartview.glassai.services.wakeword.WAKE_WORD_STATUS_KEY
-import com.smartview.glassai.services.wakeword.migrateLegacyWakeWordPreferences
 import com.smartview.glassai.ui.components.*
 import com.smartview.glassai.ui.theme.*
 import com.smartview.glassai.utils.AIModel
@@ -109,14 +108,20 @@ fun SettingsScreen(
     val modelsError by viewModel.modelsError.collectAsState()
 
     val wakeWordPrefs = remember {
-        migrateLegacyWakeWordPreferences(context)
         context.getSharedPreferences(WAKE_WORD_PREFS_NAME, Context.MODE_PRIVATE)
     }
     fun readWakeWordSettingsState() = WakeWordSettingsState(
         desiredEnabled = wakeWordPrefs.getBoolean(WAKE_WORD_ENABLED_KEY, false),
         actualStatus = WakeWordListeningStatus.fromStored(wakeWordPrefs.getString(WAKE_WORD_STATUS_KEY, null)),
     )
-    var wakeWordSettingsState by remember { mutableStateOf(readWakeWordSettingsState()) }
+    var wakeWordSettingsState by remember {
+        mutableStateOf(
+            WakeWordSettingsState(
+                desiredEnabled = false,
+                actualStatus = WakeWordListeningStatus.STOPPED,
+            ),
+        )
+    }
     var pendingWakeWordEnable by remember { mutableStateOf(false) }
 
     fun startWakeWordService() {
@@ -169,6 +174,7 @@ fun SettingsScreen(
         } else {
             context.registerReceiver(receiver, filter)
         }
+        wakeWordSettingsState = readWakeWordSettingsState()
         onDispose { context.unregisterReceiver(receiver) }
     }
 
