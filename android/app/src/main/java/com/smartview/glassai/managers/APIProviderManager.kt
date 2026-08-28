@@ -82,7 +82,7 @@ enum class APIProvider(val id: String) {
 
     val defaultModel: String
         get() = when (this) {
-            ALIBABA -> "qwen-vl-flash"
+            ALIBABA -> "qwen3-vl-flash"
             OPENROUTER -> "google/gemini-2.0-flash-001"
         }
 
@@ -209,24 +209,24 @@ data class AlibabaVisionModel(
     companion object {
         val availableModels = listOf(
             AlibabaVisionModel(
-                "qwen-vl-flash",
-                "Qwen VL Flash",
-                "快速响应，适合实时场景"
+                "qwen3-vl-flash",
+                "Qwen3 VL Flash",
+                "快速响应，推荐用于实时识图"
             ),
             AlibabaVisionModel(
-                "qwen-vl-plus",
-                "Qwen VL Plus",
-                "均衡性能，推荐日常使用"
+                "qwen3-vl-plus",
+                "Qwen3 VL Plus",
+                "更高质量，适合复杂画面分析"
             ),
             AlibabaVisionModel(
-                "qwen-vl-max",
-                "Qwen VL Max",
-                "最强性能，适合复杂任务"
+                "qwen3.5-flash",
+                "Qwen3.5 Flash",
+                "原生多模态模型，兼顾速度与推理"
             ),
             AlibabaVisionModel(
-                "qwen2.5-vl-72b-instruct",
-                "Qwen 2.5 VL 72B",
-                "大参数模型，高精度分析"
+                "qwen3.5-plus",
+                "Qwen3.5 Plus",
+                "高质量原生多模态模型"
             )
         )
     }
@@ -276,8 +276,10 @@ class APIProviderManager private constructor(context: Context) {
 
         val staticCurrentModel: String
             get() {
-                return prefs?.getString(KEY_SELECTED_MODEL, null)
-                    ?: staticCurrentProvider.defaultModel
+                return VisionModelConfig.resolve(
+                    prefs?.getString(KEY_SELECTED_MODEL, null),
+                    staticCurrentProvider
+                )
             }
 
         val staticBaseURL: String
@@ -303,9 +305,19 @@ class APIProviderManager private constructor(context: Context) {
     val currentProvider: StateFlow<APIProvider> = _currentProvider
 
     private val _selectedModel = MutableStateFlow(
-        prefs.getString(KEY_SELECTED_MODEL, null) ?: APIProvider.ALIBABA.defaultModel
+        VisionModelConfig.resolve(
+            prefs.getString(KEY_SELECTED_MODEL, null),
+            _currentProvider.value
+        )
     )
     val selectedModel: StateFlow<String> = _selectedModel
+
+    init {
+        val savedModel = prefs.getString(KEY_SELECTED_MODEL, null)
+        if (savedModel != _selectedModel.value) {
+            prefs.edit().putString(KEY_SELECTED_MODEL, _selectedModel.value).apply()
+        }
+    }
 
     // Alibaba Endpoint (Beijing/Singapore)
     private val _alibabaEndpoint = MutableStateFlow(
@@ -348,8 +360,9 @@ class APIProviderManager private constructor(context: Context) {
     }
 
     fun setSelectedModel(model: String) {
-        _selectedModel.value = model
-        prefs.edit().putString(KEY_SELECTED_MODEL, model).apply()
+        val resolvedModel = VisionModelConfig.resolve(model, _currentProvider.value)
+        _selectedModel.value = resolvedModel
+        prefs.edit().putString(KEY_SELECTED_MODEL, resolvedModel).apply()
     }
 
     fun setAlibabaEndpoint(endpoint: AlibabaEndpoint) {

@@ -183,6 +183,9 @@
     <string name="vision_model">Vision Model</string>
     <string name="select_vision_model">Select Vision Model</string>
     <string name="search_models">Search models…</string>
+    <string name="custom_model_id">Custom model ID</string>
+    <string name="custom_model_id_hint">Enter a model ID available in the selected region</string>
+    <string name="use_custom_model">Use this model</string>
     <string name="vision_capable_only">Vision capable only</string>
     <string name="output_language">Output Language</string>
     <string name="select_language">Select Language</string>

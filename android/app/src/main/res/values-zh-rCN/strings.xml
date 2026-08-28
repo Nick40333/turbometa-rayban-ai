@@ -181,6 +181,9 @@
     <string name="vision_model">视觉模型</string>
     <string name="select_vision_model">选择视觉模型</string>
     <string name="search_models">搜索模型…</string>
+    <string name="custom_model_id">自定义模型 ID</string>
+    <string name="custom_model_id_hint">请输入当前服务区域可用的模型 ID</string>
+    <string name="use_custom_model">使用此模型</string>
     <string name="vision_capable_only">仅显示视觉模型</string>
     <string name="output_language">输出语言</string>
     <string name="select_language">选择语言</string>

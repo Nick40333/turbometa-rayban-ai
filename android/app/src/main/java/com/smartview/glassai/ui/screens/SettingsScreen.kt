@@ -919,6 +919,7 @@ private fun VisionModelSelectionDialog(
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var showVisionOnly by remember { mutableStateOf(true) }
+    var customModelId by remember(selectedModel) { mutableStateOf(selectedModel) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -929,8 +930,22 @@ private fun VisionModelSelectionDialog(
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 if (visionProvider == APIProvider.ALIBABA) {
-                    // Alibaba models - static list
-                    LazyColumn {
+                    OutlinedTextField(
+                        value = customModelId,
+                        onValueChange = { customModelId = it },
+                        label = { Text(stringResource(R.string.custom_model_id)) },
+                        supportingText = { Text(stringResource(R.string.custom_model_id_hint)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    TextButton(
+                        onClick = { onSelect(customModelId.trim()) },
+                        enabled = customModelId.isNotBlank(),
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text(stringResource(R.string.use_custom_model))
+                    }
+                    LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
                         items(alibabaModels) { model ->
                             Row(
                                 modifier = Modifier

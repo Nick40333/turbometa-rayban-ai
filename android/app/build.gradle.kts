@@ -80,6 +80,7 @@ android {
 }
 
 dependencies {
+    testImplementation(libs.junit)
     // Meta Wearables DAT SDK
     implementation(libs.mwdat.core)
     implementation(libs.mwdat.camera)

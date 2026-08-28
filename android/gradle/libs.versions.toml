@@ -1,4 +1,5 @@
 [versions]
+junit = "4.13.2"
 agp = "8.6.0"
 kotlin = "2.0.0"
 mwdat = "0.4.0"
@@ -20,6 +21,7 @@ picovoice = "3.0.3"
 rtmpClient = "2.2.6"
 
 [libraries]
+junit = { module = "junit:junit", version.ref = "junit" }
 # Meta Wearables DAT SDK
 mwdat-core = { group = "com.meta.wearable", name = "mwdat-core", version.ref = "mwdat" }
 mwdat-camera = { group = "com.meta.wearable", name = "mwdat-camera", version.ref = "mwdat" }
