@@ -34,6 +34,18 @@ import com.smartview.glassai.services.wakeword.WAKE_WORD_STATUS_KEY
 internal fun isTerminalQuickVisionStatus(status: String?): Boolean =
     status == "finished" || status == "error"
 
+internal fun releaseWakeWordGateForTerminalStatus(
+    gate: WakeWordGate,
+    status: String?,
+    onReleased: (String) -> Unit = {},
+): Boolean {
+    val terminalStatus = status ?: return false
+    if (!isTerminalQuickVisionStatus(terminalStatus)) return false
+    if (!gate.release()) return false
+    onReleased(terminalStatus)
+    return true
+}
+
 internal fun dispatchWakeWord(
     gate: WakeWordGate,
     nowMs: Long,
@@ -106,9 +118,8 @@ class WakeWordService : Service() {
     private val quickVisionStatusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: android.content.Context?, intent: Intent?) {
             val status = intent?.getStringExtra(QuickVisionService.EXTRA_STATUS)
-            if (isTerminalQuickVisionStatus(status)) {
-                gate.release()
-                Log.i(TAG, "Wake word gate released after Quick Vision status=$status")
+            releaseWakeWordGateForTerminalStatus(gate, status) { terminalStatus ->
+                Log.i(TAG, "Wake word gate released after Quick Vision status=$terminalStatus")
             }
         }
     }

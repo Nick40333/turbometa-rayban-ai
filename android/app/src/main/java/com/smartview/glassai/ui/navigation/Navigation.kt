@@ -66,16 +66,22 @@ fun TurboMetaNavigation(
     val navController = rememberNavController()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val wakeWordNavigationController = remember(navController) {
+        WakeWordNavigationController(Screen.QuickVision.route) { route ->
+            navController.navigate(route) {
+                launchSingleTop = true
+            }
+        }
+    }
 
-    DisposableEffect(context, lifecycleOwner, navController) {
+    DisposableEffect(context, lifecycleOwner, wakeWordNavigationController) {
+        wakeWordNavigationController.activate()
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
-                if (navController.currentDestination?.route == Screen.QuickVision.route) return
-
-                navController.navigate(Screen.QuickVision.route) {
-                    launchSingleTop = true
-                }
+                wakeWordNavigationController.onWakeWordDetected(
+                    isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
+                    currentRoute = navController.currentDestination?.route,
+                )
             }
         }
         ContextCompat.registerReceiver(
@@ -84,7 +90,10 @@ fun TurboMetaNavigation(
             IntentFilter(WakeWordService.ACTION_WAKE_WORD_DETECTED),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        onDispose { context.unregisterReceiver(receiver) }
+        onDispose {
+            wakeWordNavigationController.dispose()
+            context.unregisterReceiver(receiver)
+        }
     }
 
     val bottomNavItems = listOf(

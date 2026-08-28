@@ -19,23 +19,26 @@ Two confirmed gaps were addressed without changing model assets or detection par
 
 The receiver is registered for the composition lifetime and unregistered in `DisposableEffect.onDispose`. It navigates only when the activity lifecycle is at least `RESUMED`; backgrounded or locked apps do not launch an activity and continue service-only processing. It also returns when the current route is already Quick Vision and uses `launchSingleTop`, preventing duplicate Quick Vision destinations from repeated accepted broadcasts.
 
+The navigation decision is now isolated in the pure `WakeWordNavigationController`, rather than asserted through source text. Its executable tests cover a resumed wake event, a background event, an already-Quick-Vision route, and an event delivered after disposal. The Android receiver activates the controller before registration and deactivates it before unregistering, so a lifecycle teardown cannot navigate through a stale handler.
+
 ## Event-only observability
 
 - `SherpaWakeWordEngine` logs the canonical mapped label only after `WakeWord.fromEngineResult` succeeds; no raw audio, audio samples, tokens, API keys, or other secrets are logged.
 - `WakeWordGateDecision` distinguishes `ACCEPTED`, `BUSY`, and `DEBOUNCED` while preserving the boolean `tryAcquire` API for existing callers.
-- `WakeWordService` logs accepted/rejected gate results with the canonical label, Quick Vision dispatch success/failure, and release following `finished` or `error` status.
+- `WakeWordGate.release()` is synchronized and returns whether it actually changed `busy` to idle. `WakeWordService` logs a terminal release only when that transition is true, so Quick Vision's duplicate `finished` broadcasts and terminal statuses received while the gate is already idle do not claim a second release.
+- `WakeWordService` logs accepted/rejected gate results with the canonical label and Quick Vision dispatch success/failure.
 
 This creates enough event-only evidence for the next device run to separate model detection/mapping misses from expected busy/debounce suppression and dispatch failures.
 
 ## Test-first evidence
 
-Before production changes, focused source contracts were added for navigation lifecycle/duplicate-destination protection and the required runtime boundaries. They were observed RED from `S:\android`:
+The initial source-token contracts were replaced by executable behavior tests. Before the review fix's production changes, the focused test command was observed RED from `S:\android` because `WakeWordNavigationController` and `releaseWakeWordGateForTerminalStatus` did not exist:
 
 ```powershell
-.\gradlew.bat testDebugUnitTest --tests 'com.smartview.glassai.ui.navigation.WakeWordNavigationSourceContractTest' --tests 'com.smartview.glassai.services.wakeword.WakeWordRuntimeObservabilitySourceContractTest' --no-daemon --no-configuration-cache --rerun-tasks
+.\gradlew.bat testDebugUnitTest --tests 'com.smartview.glassai.ui.navigation.WakeWordNavigationControllerTest' --tests 'com.smartview.glassai.services.wakeword.WakeWordRuntimeObservabilityTest' --no-daemon --no-configuration-cache --rerun-tasks
 ```
 
-Both contracts failed because the receiver and event-boundary logs did not yet exist. After the minimal implementation, the same focused contracts plus `WakeWordGateTest` passed.
+After the minimal implementation, the same focused tests plus `WakeWordGateTest` passed. `WakeWordRuntimeObservabilityTest` executes gate-decision values, accepted/rejected dispatch, dispatch failure/release, one real terminal release, and duplicate/unrelated terminal no-ops; it does not inspect source text.
 
 Full verification, using JDK 17 and the existing `S:` worktree mapping:
 

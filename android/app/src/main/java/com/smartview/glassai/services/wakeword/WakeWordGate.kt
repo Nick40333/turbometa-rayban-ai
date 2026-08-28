@@ -27,7 +27,9 @@ class WakeWordGate(private val debounceMs: Long) {
     }
 
     @Synchronized
-    fun release() {
+    fun release(): Boolean {
+        if (!busy) return false
         busy = false
+        return true
     }
 }
