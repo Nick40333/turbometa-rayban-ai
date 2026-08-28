@@ -17,28 +17,52 @@ val requiredWakeWordAssets = requiredWakeWordAssetChecksums.keys
 val sherpaRuntimeAar = "sherpa-onnx-1.13.6.aar"
 val sherpaRuntimeAarChecksum = "0012d9a28f15bd6fb966b62b70a75da3990512fdccce28b83098248ce4be1698"
 
-fun sha256(file: java.io.File): String = MessageDigest
-    .getInstance("SHA-256")
-    .digest(file.readBytes())
-    .joinToString("") { "%02x".format(it.toInt() and 0xff) }
-
 tasks.register("verifyWakeWordAssets") {
+    val assetFiles = requiredWakeWordAssets.map { name ->
+        layout.projectDirectory.file("src/main/assets/kws-zh-en/$name")
+    }
+    val runtimeFile = layout.projectDirectory.file("libs/$sherpaRuntimeAar")
+    inputs.files(assetFiles)
+    inputs.file(runtimeFile)
+    requiredWakeWordAssetChecksums.forEach { (name, checksum) ->
+        inputs.property("checksum.asset.$name", checksum)
+    }
+    inputs.property("checksum.runtime.$sherpaRuntimeAar", sherpaRuntimeAarChecksum)
+
     doLast {
-        val dir = file("src/main/assets/kws-zh-en")
-        val missing = requiredWakeWordAssets.filterNot { dir.resolve(it).isFile }
+        fun sha256(file: java.io.File, normalizeTextLineEndings: Boolean = false): String = MessageDigest
+            .getInstance("SHA-256")
+            .digest(
+                if (normalizeTextLineEndings) {
+                    file.readText(Charsets.UTF_8).replace("\r\n", "\n").toByteArray(Charsets.UTF_8)
+                } else {
+                    file.readBytes()
+                }
+            )
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+        val filesByName = inputs.files.files.associateBy { it.name }
+        val expectedAssets = inputs.properties
+            .filterKeys { it.startsWith("checksum.asset.") }
+            .mapKeys { it.key.removePrefix("checksum.asset.") }
+            .mapValues { it.value.toString() }
+        val missing = expectedAssets.keys.filterNot { filesByName[it]?.isFile == true }
         check(missing.isEmpty()) { "Missing wake-word assets: ${missing.joinToString()}" }
-        val runtime = file("libs/$sherpaRuntimeAar")
-        check(runtime.isFile) { "Missing sherpa runtime: $sherpaRuntimeAar" }
+        val runtimeEntry = inputs.properties.entries.single { it.key.startsWith("checksum.runtime.") }
+        val runtimeName = runtimeEntry.key.removePrefix("checksum.runtime.")
+        val runtime = checkNotNull(filesByName[runtimeName]) { "Missing sherpa runtime: $runtimeName" }
+        check(runtime.isFile) { "Missing sherpa runtime: $runtimeName" }
         val checksumMismatches = buildList {
-            requiredWakeWordAssetChecksums.forEach { (name, expected) ->
-                if (sha256(dir.resolve(name)) != expected) add(name)
+            expectedAssets.forEach { (name, expected) ->
+                val file = filesByName.getValue(name)
+                if (sha256(file, normalizeTextLineEndings = name.endsWith(".txt")) != expected) add(name)
             }
-            if (sha256(runtime) != sherpaRuntimeAarChecksum) add("libs/$sherpaRuntimeAar")
+            if (sha256(runtime) != runtimeEntry.value.toString()) add("libs/$runtimeName")
         }
         check(checksumMismatches.isEmpty()) {
             "Wake-word asset checksum mismatch: ${checksumMismatches.joinToString()}"
         }
-        val keywords = dir.resolve("keywords.txt").readLines().filter { it.isNotBlank() }
+        val keywords = filesByName.getValue("keywords.txt").readLines().filter { it.isNotBlank() }
         check(keywords.map { it.substringAfter('@') }.toSet() == setOf("XIAO_LE")) {
             "keywords.txt must contain exactly XIAO_LE"
         }
