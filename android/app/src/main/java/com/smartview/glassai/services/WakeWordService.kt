@@ -159,6 +159,7 @@ class WakeWordService : Service() {
 
                 val initializedEngine = SherpaWakeWordEngine(assets)
                 wakeWordEngine = initializedEngine
+                Log.i(TAG, "Wake word engine initialized")
                 val minBufferSize = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
@@ -177,6 +178,7 @@ class WakeWordService : Service() {
                 check(initializedRecord.state == AudioRecord.STATE_INITIALIZED) { "Unable to initialize microphone" }
 
                 initializedRecord.startRecording()
+                Log.i(TAG, "Wake word AudioRecord initialized and started")
                 engine = initializedEngine
                 audioRecord = initializedRecord
                 listening = true
@@ -184,6 +186,7 @@ class WakeWordService : Service() {
                     { listenForWakeWords(initializedRecord, initializedEngine) },
                     "WakeWordListener",
                 ).also(Thread::start)
+                Log.i(TAG, "Wake word listener worker started")
                 publishListeningStatus(WakeWordListeningStatus.LISTENING)
                 true
             } catch (error: Exception) {

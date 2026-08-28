@@ -180,34 +180,43 @@ Quick Vision includes the three wake words **Lake**, **小乐**, and **alaya** i
 
 ## Requirements | 要求
 
-- Android 8.0 (API 26) or higher
+- Android 12 (API 31) or higher
 - Ray-Ban Meta glasses paired via Meta View app
-- Android 8.0 (API 26) 或更高版本
+- Android 12（API 31）或更高版本
 - 通过 Meta View 应用配对的 Ray-Ban Meta 眼镜
 
 ---
 
 ## Build | 构建
 
+Run commands from `android/` with JDK 17 installed and `JAVA_HOME` pointing to that JDK. / 请在 `android/` 目录中执行命令，并安装 JDK 17、将 `JAVA_HOME` 指向该 JDK。
+
 ```bash
-# Debug build
+# macOS/Linux: debug build
 ./gradlew assembleDebug
 
-# Release build
+# macOS/Linux: release build
 ./gradlew assembleRelease
+```
 
-# Install to device
-./gradlew installDebug
+```powershell
+# Windows: debug build
+.\gradlew.bat assembleDebug
+
+# Windows: release build
+.\gradlew.bat assembleRelease
 ```
 
 ### Offline wake-word verification | 离线唤醒词验证
 
-From `android/`, use JDK 17 and run the complete wake-word verification before distributing a debug APK:
+From `android/`, use the checked-in Gradle wrapper to run the complete wake-word verification before distributing a debug APK:
 
 ```powershell
-$env:JAVA_HOME='C:\Program Files\Eclipse Adoptium\jdk-17.0.20.101-hotspot'
-$env:ANDROID_HOME="$env:LOCALAPPDATA\Android\Sdk"
-& "$env:JAVA_HOME\bin\java.exe" -classpath 'S:\android\gradle\wrapper\gradle-wrapper.jar' org.gradle.wrapper.GradleWrapperMain -p S:\android verifyWakeWordAssets testDebugUnitTest connectedDebugAndroidTest assembleDebug --no-daemon --no-configuration-cache
+.\gradlew.bat verifyWakeWordAssets testDebugUnitTest connectedDebugAndroidTest assembleDebug --no-daemon --no-configuration-cache
+```
+
+```bash
+./gradlew verifyWakeWordAssets testDebugUnitTest connectedDebugAndroidTest assembleDebug --no-daemon --no-configuration-cache
 ```
 
 `connectedDebugAndroidTest` requires an authorized Android device. The universal debug APK is produced at `app/build/outputs/apk/debug/app-universal-debug.apk`; the arm64 build is `app/build/outputs/apk/debug/app-arm64-v8a-debug.apk`.
