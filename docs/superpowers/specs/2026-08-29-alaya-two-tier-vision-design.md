@@ -6,13 +6,13 @@ Connect TurboMeta Android and Ray-Ban Meta glasses to Alaya through the existing
 
 ## Scope
 
-This design covers Android only. Ray-Ban Meta remains connected through the Meta DAT SDK; Alaya never pairs directly with the glasses. The existing local “小乐” wake word, phone microphone foreground service, camera capture, result storage, and Android TTS remain the hardware and presentation layer.
+This design covers Android only. Ray-Ban Meta remains connected through the Meta DAT SDK; Alaya never pairs directly with the glasses. The existing local “小乐” sherpa model, foreground-service lifecycle, camera capture, result storage, and Android TTS remain the hardware and presentation layer; the foreground audio source changes to the confirmed glasses HFP/SCO input.
 
 The first delivery includes:
 
 - Alaya QR pairing and encrypted device-token storage.
 - Gateway WebSocket v3 connection and reconnect behavior.
-- Post-wake command capture from the Ray-Ban Meta microphone through Android Bluetooth HFP/SCO, followed by Alaya streaming ASR.
+- Continuous Ray-Ban Meta microphone input through Android Bluetooth HFP/SCO: local sherpa-onnx wake detection and post-wake Alaya streaming ASR share the same glasses-origin audio stream.
 - Three user-selectable routing modes: automatic, always fast, and always Alaya.
 - Level 1 direct Alaya vision.
 - Level 2 Alaya Agent processing with conversation continuity.
@@ -22,7 +22,7 @@ The first delivery includes:
 
 Realtime RTC voice, continuous video upload, Android Node reverse commands, and changes to glasses firmware are outside this delivery.
 
-The phone microphone is used only for local “小乐” detection. It must not record the command that follows the wake word.
+The phone microphone is not used by this feature. Both local “小乐” detection and the command following the wake word must originate from the confirmed Ray-Ban Meta HFP/SCO input.
 
 ## System Architecture
 
@@ -31,8 +31,9 @@ Ray-Ban Meta
     │ Meta DAT SDK: camera, connection, audio output
     ▼
 TurboMeta Android
-    ├── phone microphone: local sherpa-onnx wake word (“小乐”) only
-    ├── glasses microphone: Bluetooth HFP/SCO command capture
+    ├── glasses microphone: Bluetooth HFP/SCO continuous PCM input
+    │    ├── local sherpa-onnx wake word (“小乐”)
+    │    └── post-wake Alaya ASR command capture
     ├── QuickVisionService capture and TTS lifecycle
     ├── VisionTierRouter
     │    ├── Level 1: Alaya glasses.vision
@@ -114,19 +115,22 @@ Rules:
 
 The initial routing rules are deterministic and locally testable. Server-side `glasses.intent` may be introduced later as an optional refinement, but it must not add a required network round trip before every quick recognition.
 
-### GlassesCommandCapture
+### GlassesWakeAndCommandCapture
 
 Responsibilities:
 
-- On wake detection, fully stop and release the phone-microphone wake recorder before requesting another audio input.
-- Reuse the existing `BluetoothAudioManager` and select the Ray-Ban Meta HFP/SCO communication device.
-- Wait at most 5 seconds for a confirmed Bluetooth audio route.
+- Reuse the existing `BluetoothAudioManager`, select the Ray-Ban Meta HFP/SCO communication device, and confirm that Android reports the Bluetooth communication device before opening `AudioRecord`.
+- Keep a foreground-service-owned mono PCM16 stream from the confirmed glasses input while wake detection is enabled.
+- Feed that stream to sherpa-onnx locally until “小乐” is detected.
+- Preserve a short pre-roll/ring buffer and, after detection, route subsequent glasses audio to Alaya ASR without switching microphone devices.
 - Capture mono PCM16 from `AudioRecord` with `MediaRecorder.AudioSource.VOICE_COMMUNICATION` at 16 kHz.
 - Stream binary PCM frames to `/remote/ws/glasses-asr?device_token=<token>` after sending the JSON configuration frame.
 - Stop on the first final ASR result, explicit cancellation, 1.2 seconds of trailing silence after speech, or an 8-second overall deadline.
-- Release `AudioRecord`, stop the temporary SCO route, and restart phone-microphone wake detection only after capture, analysis, and TTS have ended.
+- Pause capture during TTS to prevent self-wake. After TTS, re-confirm or reacquire the glasses HFP/SCO route and resume local wake detection.
 
-The Meta DAT camera SDK does not supply this audio stream. “Glasses microphone” means Android routes `AudioRecord` through the paired Ray-Ban HFP/SCO input. If the route cannot be confirmed, the operation fails with “眼镜麦克风不可用” and resumes wake detection. It must not silently capture the command from the phone microphone.
+The Meta DAT camera SDK 0.4.0 does not supply this audio stream. “Glasses microphone” means Android routes `AudioRecord` through the paired Ray-Ban HFP/SCO input. If the route cannot be confirmed, the service reports “眼镜麦克风不可用” and does not start wake detection. It must not silently capture from the phone microphone.
+
+This approximates Meta's interaction state machine but not Meta's private low-power implementation. Meta's native wake detector can run inside the glasses audio DSP; DAT does not expose custom DSP wake-model deployment. TurboMeta therefore incurs continuous Bluetooth and Android foreground-service cost.
 
 ASR configuration frame:
 
@@ -204,32 +208,30 @@ The one-time pairing code is not retained after the bind request.
 
 ### Level 1: Fast Vision
 
-1. Local sherpa-onnx detects “小乐”.
-2. TurboMeta releases the phone wake-word recorder and switches audio input to the glasses HFP/SCO microphone.
-3. Alaya streaming ASR returns the spoken command. No speech defaults to “看看这是什么”.
-4. TurboMeta captures one JPEG frame through Meta DAT.
-5. The router selects Level 1.
-6. `glasses.vision` receives the user's question and compressed image.
-7. TurboMeta stores the response and reads it through Android TTS.
-8. The glasses input route is released and phone wake-word listening resumes only after TTS completion.
+1. The glasses HFP/SCO audio stream feeds local sherpa-onnx, which detects “小乐”.
+2. The same glasses-origin stream continues into Alaya streaming ASR for the spoken command. No speech defaults to “看看这是什么”.
+3. TurboMeta captures one JPEG frame through Meta DAT.
+4. The router selects Level 1.
+5. `glasses.vision` receives the user's question and compressed image.
+6. TurboMeta stores the response and reads it through Android TTS.
+7. Capture pauses during TTS; glasses-microphone wake listening resumes only after TTS completion and route confirmation.
 
 ### Level 2: Alaya Agent
 
-1. Local sherpa-onnx detects “小乐”.
-2. TurboMeta releases the phone wake-word recorder and records the command through the glasses HFP/SCO microphone.
-3. Alaya streaming ASR supplies the original utterance.
-4. TurboMeta captures one JPEG frame.
-5. The router selects Level 2.
-6. `glasses.vision` produces a grounded visual description.
-7. TurboMeta combines the original utterance and description and sends `chat.send` with `channel="glasses"`.
-8. TurboMeta receives streaming `text_delta` events and a terminal `done` event.
-9. The conversation ID is retained for follow-up requests.
-10. The final answer is stored and read through Android TTS, after which phone wake detection resumes.
+1. Local sherpa-onnx detects “小乐” from the continuous glasses HFP/SCO stream.
+2. The same stream supplies the command to Alaya streaming ASR.
+3. TurboMeta captures one JPEG frame.
+4. The router selects Level 2.
+5. `glasses.vision` produces a grounded visual description.
+6. TurboMeta combines the original utterance and description and sends `chat.send` with `channel="glasses"`.
+7. TurboMeta receives streaming `text_delta` events and a terminal `done` event.
+8. The conversation ID is retained for follow-up requests.
+9. The final answer is stored and read through Android TTS, after which glasses-microphone wake detection resumes.
 
 ### Degradation
 
 - Not paired, offline, handshake failure, or Level 1 timeout: call the existing vision provider and announce that Alaya is unavailable and quick vision was used.
-- Glasses HFP/SCO input unavailable: announce “眼镜麦克风不可用”, do not substitute the phone microphone, and resume wake detection.
+- Glasses HFP/SCO input unavailable: report “眼镜麦克风不可用”, do not substitute the phone microphone, and keep wake detection disabled until the glasses route is restored.
 - ASR returns no final speech before the deadline: use “看看这是什么” and continue through Level 1.
 - Level 2 vision succeeds but Agent processing fails: read the Level 1 visual description instead of failing the whole request.
 - Invalid or revoked token: disconnect, erase the invalid credentials, retain normal quick vision, and request pairing again.
@@ -304,8 +306,8 @@ The connection test must report separately:
 - Disconnect and timeout fail pending operations without replaying them.
 - Invalid-token response clears pairing state.
 - Alaya failure invokes the existing vision service exactly once.
-- Audio handoff stops phone wake capture before opening the glasses HFP/SCO input.
-- An unavailable glasses input never opens a phone-microphone command recorder.
+- Wake detection receives PCM only after the glasses HFP/SCO input is confirmed.
+- An unavailable glasses input never opens a phone-microphone wake or command recorder.
 - Streaming ASR sends the 16 kHz configuration before binary PCM and returns final text for routing.
 
 ### Device Acceptance
@@ -317,7 +319,9 @@ The connection test must report separately:
 5. Revoking the phone from Alaya forces re-pairing without breaking ordinary quick vision.
 6. A sensitive Agent action presents an approval UI and does not run without explicit approval.
 7. Wake-word listening does not retrigger while capture, Agent processing, or TTS is active.
-8. Covering or moving the phone while speaking the post-wake command does not replace the selected Ray-Ban HFP/SCO input; disconnecting HFP reports “眼镜麦克风不可用” instead of recording from the phone.
+8. Covering or moving the phone during wake and command speech does not change recognition input; disconnecting HFP reports “眼镜麦克风不可用” instead of recording from the phone.
+
+Before full feature integration, the target OPPO Reno8 and Ray-Ban Meta Gen 2 must pass a feasibility gate: 10 minutes of screen-off glasses-microphone wake listening, repeated wake/command capture, and at least 10 concurrent DAT camera operations without audio-route fallback, critical stream failure, or unacceptable frame collapse. The gate records phone/glasses battery change and the selected Android communication-device type. Failure stops the implementation before Agent integration and is reported as a hardware/firmware limitation.
 
 ## Definition of Done
 
