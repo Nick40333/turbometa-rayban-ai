@@ -7,6 +7,7 @@ enum class TtsUtteranceOutcome {
     ERROR,
     TIMEOUT,
     ENQUEUE_ERROR,
+    CANCELLED,
 }
 
 class TtsUtteranceCompletion {
