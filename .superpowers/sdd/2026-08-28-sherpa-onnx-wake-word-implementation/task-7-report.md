@@ -11,7 +11,17 @@ Two confirmed gaps were addressed without changing model assets or detection par
 1. A foreground TurboMeta activity had no receiver for the package-scoped `WakeWordService.ACTION_WAKE_WORD_DETECTED` broadcast, so a successful wake did not take the visible app to `Screen.QuickVision`.
 2. The runtime did not log the canonical detected label, gate decision, dispatch outcome, or terminal gate release, so Lake/alaya misses could not be assigned to detection, mapping, debounce, or busy suppression.
 
-`keywords.txt`, `keywordsScore`, `keywordsThreshold`, `numTrailingBlanks`, model assets, and inference-thread configuration were not changed.
+`keywordsScore`, `keywordsThreshold`, `numTrailingBlanks`, model assets, and inference-thread configuration were not changed.
+
+## Product narrowing and TTS recovery
+
+The product now exposes and accepts only **小乐**. `keywords.txt` contains exactly `x iǎo l è @XIAO_LE`; the Gradle asset verifier checksum and exact-label assertion were updated accordingly. The `WakeWord` runtime policy no longer has Lake/alaya enum values, and the settings copy, foreground notification, and Android README no longer claim that either alternative is supported. The bundled bilingual model files remain unchanged.
+
+The OPPO evidence supplied for this phase identifies a separate Quick Vision result-audio boundary: `pm query-services -a android.intent.action.TTS_SERVICE` returned one enabled engine, `com.iflytek.speechsuite/.TtsService`; `tts_default_synth` was null; and the old implicit `TextToSpeech(this, this)` initialization returned `status=-1`.
+
+`QuickVisionService` now reads the configured secure default when present, discovers visible `TTS_SERVICE` providers, and uses a pure deterministic selector: an enabled configured package first, then other enabled packages sorted by package name. It initializes each candidate explicitly and falls through if initialization or the system-locale language check fails. There is no vendor hard-code, secure-setting mutation, or software installation. The manifest declares the TTS service query for package visibility. If no usable engine remains, the service emits an actionable error and continues without a crash.
+
+TTS event logs are event-only: configured/selected package, init status, language result/availability, enqueue result, completion/error, and timeout. They exclude the utterance text, vision result, audio, credentials, and other secrets. `speakAndWait` now waits for the matching utterance `onDone`/`onError` callback, treats enqueue failure as terminal, and returns after a bounded 30-second timeout when callbacks never arrive.
 
 ## Navigation behavior
 
@@ -43,11 +53,19 @@ After the minimal implementation, the same focused tests plus `WakeWordGateTest`
 Full verification, using JDK 17 and the existing `S:` worktree mapping:
 
 ```powershell
-.\gradlew.bat verifyWakeWordAssets testDebugUnitTest compileDebugKotlin --no-daemon --no-configuration-cache --rerun-tasks
+.\gradlew.bat clean verifyWakeWordAssets testDebugUnitTest compileDebugKotlin assembleDebug --no-daemon --no-configuration-cache --no-build-cache
 ```
 
-Result: `BUILD SUCCESSFUL`; wake-word assets verified, all debug unit tests passed, and Kotlin compilation succeeded. Existing project deprecation warnings remain in unrelated Bluetooth, RTMP, Compose icon, and theme code.
+Result: `BUILD SUCCESSFUL in 34s`; 44 tasks executed. Wake-word assets verified, all debug unit tests passed, Kotlin compilation succeeded, and the debug APK assembled. Existing project deprecation warnings remain in unrelated Bluetooth, RTMP, Compose icon, and theme code.
+
+TDD evidence for this phase:
+
+- New `TtsEngineSelectorTest` and `TtsUtteranceCompletionTest` were first run RED because their pure production types did not exist; after implementation they passed.
+- The updated `WakeWordTest` and `WakeWordCopyContractTest` were first run RED against the prior three-label policy and copy; after the single-keyword change they passed.
+- The selector contract covers enabled configured preference, deterministic enabled fallback, and no enabled engine. The completion contract covers exactly-once done/error terminal completion and the timeout terminal state.
+
+An initial clean verification launched from the physical path containing Chinese characters made Gradle's test executor report `ClassNotFoundException` for every compiled test class, including unrelated pre-existing tests. The `.class` files were present, and a clean rerun from the existing ASCII `S:\android` mapping executed the entire suite successfully. This is a workspace path/tooling boundary, not a test or product-source failure.
 
 ## Device status
 
-The OPPO device disconnected before this code work; no APK was installed and no runtime claim is made for these changes. On reconnection, first confirm/stop the prior foreground microphone service, install the new APK without clearing data, then perform timestamped attempts for `小乐`, `Lake`, and `alaya` at more than 10-second intervals. The new logs will identify each accepted label, any `BUSY`/`DEBOUNCED` rejection, dispatch outcome, and terminal release.
+The OPPO device is connected but no APK was installed and no runtime claim is made for these changes. Do not change system TTS settings. After review, install without clearing data, confirm/stop the prior foreground microphone service as needed, then perform timestamped `小乐` attempts at more than 10-second intervals. The new logs will identify the selected TTS package, init/language/enqueue/completion outcome, each accepted label, any `BUSY`/`DEBOUNCED` rejection, dispatch outcome, and terminal release.

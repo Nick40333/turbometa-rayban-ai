@@ -9,25 +9,38 @@ import org.junit.Test
 class WakeWordCopyContractTest {
 
     @Test
-    fun `offline multilingual wake word copy has no legacy credential requirement`() {
+    fun `offline Xiao Le wake word copy has no stale alternatives or legacy credential requirement`() {
         val androidRoot = findAndroidRoot()
         val englishStrings = File(androidRoot, "app/src/main/res/values/strings.xml").readText()
         val chineseStrings = File(androidRoot, "app/src/main/res/values-zh-rCN/strings.xml").readText()
+        val readme = File(androidRoot, "README.md").readText()
+        val keywords = File(androidRoot, "app/src/main/assets/kws-zh-en/keywords.txt").readLines()
+        val wakeWordService = File(
+            androidRoot,
+            "app/src/main/java/com/smartview/glassai/services/WakeWordService.kt",
+        ).readText()
         val englishEnabledDescription = enabledDescription(englishStrings)
 
         listOf(englishStrings, chineseStrings).forEach { strings ->
             val enabledDescription = enabledDescription(strings)
 
-            assertTrue(enabledDescription.contains("Lake"))
             assertTrue(enabledDescription.contains("小乐"))
-            assertTrue(enabledDescription.contains("alaya"))
+            assertFalse(enabledDescription.contains("Lake"))
+            assertFalse(enabledDescription.contains("alaya"))
             assertFalse(strings.contains("Jarvis"))
         }
 
         assertEquals(
-            """Say \"Lake\", \"小乐\", or \"alaya\" to trigger Quick Vision""",
+            """Say \"小乐\" to trigger Quick Vision""",
             englishEnabledDescription,
         )
+        assertEquals(listOf("x iǎo l è @XIAO_LE"), keywords)
+        assertTrue(readme.contains("小乐"))
+        assertFalse(readme.contains("Lake"))
+        assertFalse(readme.contains("alaya"))
+        assertTrue(wakeWordService.contains("Listening for 小乐"))
+        assertFalse(wakeWordService.contains("Lake"))
+        assertFalse(wakeWordService.contains("alaya"))
 
         val migrationSource = File(
             androidRoot,

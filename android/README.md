@@ -20,9 +20,9 @@ Ray-Ban Meta 智能眼镜 AI 助手 Android 版本。
 
 ### Quick Vision | 快速识图
 - Take photos with glasses and get AI analysis
-- Wake word detection: Say "Lake", "小乐", or "alaya" to trigger Quick Vision
+- Wake word detection: Say "小乐" to trigger Quick Vision
 - 用眼镜拍照并获取 AI 分析
-- 唤醒词检测：说“Lake”、“小乐”或“alaya”触发快速识图
+- 唤醒词检测：说“小乐”触发快速识图
 
 ### Multi-Provider Support | 多提供商支持
 - **Vision API**: Alibaba Dashscope / OpenRouter (Gemini, Claude, etc.)
@@ -48,15 +48,15 @@ Ray-Ban Meta 智能眼镜 AI 助手 Android 版本。
 
 ### Offline Wake Word Detection | 离线唤醒词检测
 
-Quick Vision includes the three wake words **Lake**, **小乐**, and **alaya** in the APK. Recognition runs entirely on the phone with the bundled bilingual model: it does not need an account, access key, custom model file, or network connection.
+Quick Vision includes the **小乐** wake word in the APK. Recognition runs entirely on the phone with the bundled bilingual model: it does not need an account, access key, custom model file, or network connection.
 
-快速识图 APK 内置 **Lake**、**小乐**和 **alaya** 三个唤醒词。识别使用随应用发布的中英双语模型，完全在手机本地运行；不需要账号、Access Key、自定义模型文件或网络连接。
+快速识图 APK 内置 **小乐** 唤醒词。识别使用随应用发布的中英双语模型，完全在手机本地运行；不需要账号、Access Key、自定义模型文件或网络连接。
 
 #### Enable and use | 启用与使用
 
 1. In **Settings → Quick Vision**, turn on **Wake word detection**. / 在**设置 → 快速识图**中打开**唤醒词检测**。
 2. Grant the microphone permission when Android asks. The service cannot listen without it. / Android 请求时授予麦克风权限；没有该权限服务无法监听。
-3. Keep the foreground notification visible while listening. Say **Lake**, **小乐**, or **alaya** to start Quick Vision. / 监听期间请保留前台服务通知；说出 **Lake**、**小乐**或 **alaya** 即可启动快速识图。
+3. Keep the foreground notification visible while listening. Say **小乐** to start Quick Vision. / 监听期间请保留前台服务通知；说出 **小乐** 即可启动快速识图。
 4. Turn the switch off, or use the notification action, to stop microphone listening. / 关闭开关或使用通知操作即可停止麦克风监听。
 
 #### Background, privacy, and power | 后台、隐私与功耗

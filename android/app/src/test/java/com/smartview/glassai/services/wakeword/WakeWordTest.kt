@@ -7,10 +7,11 @@ import org.junit.Test
 class WakeWordTest {
 
     @Test
-    fun `maps only configured engine labels`() {
-        assertEquals(WakeWord.LAKE, WakeWord.fromEngineResult("LAKE"))
+    fun `maps only the configured Xiao Le engine label`() {
+        assertEquals(listOf(WakeWord.XIAO_LE), WakeWord.entries.toList())
         assertEquals(WakeWord.XIAO_LE, WakeWord.fromEngineResult("XIAO_LE"))
-        assertEquals(WakeWord.ALAYA, WakeWord.fromEngineResult("ALAYA"))
+        assertNull(WakeWord.fromEngineResult("LAKE"))
+        assertNull(WakeWord.fromEngineResult("ALAYA"))
         assertNull(WakeWord.fromEngineResult("JARVIS"))
         assertNull(WakeWord.fromEngineResult(""))
     }

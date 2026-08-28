@@ -1,9 +1,7 @@
 package com.smartview.glassai.services.wakeword
 
 enum class WakeWord {
-    LAKE,
-    XIAO_LE,
-    ALAYA;
+    XIAO_LE;
 
     companion object {
         fun fromEngineResult(raw: String): WakeWord? =

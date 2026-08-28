@@ -11,7 +11,7 @@ val requiredWakeWordAssetChecksums = mapOf(
     "decoder.onnx" to "63a22dd60f40fff082ac3e09afa507f6787da36df76ded2fbe145fa233e22c21",
     "joiner.int8.onnx" to "190d4067b4cc20b72a42a1916e69d92052000fb7051a427ebb1bc72a69207dc1",
     "tokens.txt" to "2d3f32311f9b692b964da3c90e830258d3e78e013cb0c992dbfb15cd5a1a71b0",
-    "keywords.txt" to "19f5ae803934e95adfb161095fb2e8445f54727d0fa377d0ee036157d38e9ca3",
+    "keywords.txt" to "80b14b4474f1d9f181e290b1b59dfc072e95222961118e7e8acbbd6bde75f8b3",
 )
 val requiredWakeWordAssets = requiredWakeWordAssetChecksums.keys
 val sherpaRuntimeAar = "sherpa-onnx-1.13.6.aar"
@@ -39,8 +39,8 @@ tasks.register("verifyWakeWordAssets") {
             "Wake-word asset checksum mismatch: ${checksumMismatches.joinToString()}"
         }
         val keywords = dir.resolve("keywords.txt").readLines().filter { it.isNotBlank() }
-        check(keywords.map { it.substringAfter('@') }.toSet() == setOf("LAKE", "XIAO_LE", "ALAYA")) {
-            "keywords.txt must contain exactly LAKE, XIAO_LE, and ALAYA"
+        check(keywords.map { it.substringAfter('@') }.toSet() == setOf("XIAO_LE")) {
+            "keywords.txt must contain exactly XIAO_LE"
         }
     }
 }

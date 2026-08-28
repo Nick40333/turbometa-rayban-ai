@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
@@ -16,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
@@ -33,6 +35,10 @@ import com.smartview.glassai.R
 import com.smartview.glassai.data.QuickVisionStorage
 import com.smartview.glassai.managers.APIProviderManager
 import com.smartview.glassai.managers.QuickVisionModeManager
+import com.smartview.glassai.services.tts.TtsEngineCandidate
+import com.smartview.glassai.services.tts.TtsEngineSelector
+import com.smartview.glassai.services.tts.TtsUtteranceCompletion
+import com.smartview.glassai.services.tts.TtsUtteranceOutcome
 import com.smartview.glassai.utils.APIKeyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +53,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 /**
@@ -61,6 +68,8 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
         private const val TAG = "QuickVisionService"
         private const val NOTIFICATION_ID = 1002
         private const val CHANNEL_ID = "quick_vision_channel"
+        private const val TTS_INITIALIZATION_TIMEOUT_MS = 10_000L
+        private const val TTS_UTTERANCE_TIMEOUT_MS = 30_000L
 
         // Service actions
         const val ACTION_CAPTURE_AND_ANALYZE = "com.smartview.glassai.CAPTURE_AND_ANALYZE"
@@ -78,6 +87,10 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
     private var ttsInitLatch = CountDownLatch(1)
+    private var ttsCandidates: List<TtsEngineCandidate> = emptyList()
+    private var nextTtsCandidateIndex = 0
+    private var selectedTtsPackage: String? = null
+    private var ttsInitializationFinished = false
     private lateinit var apiKeyManager: APIKeyManager
     private lateinit var providerManager: APIProviderManager
     private lateinit var visionService: VisionAPIService
@@ -107,42 +120,28 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
         quickVisionStorage = QuickVisionStorage.getInstance(this)
         modeManager = QuickVisionModeManager.getInstance(this)
 
-        // Initialize TTS
-        tts = TextToSpeech(this, this)
+        initializeTts()
     }
 
     override fun onInit(status: Int) {
-        Log.d(TAG, "TTS onInit called with status: $status")
-        if (status == TextToSpeech.SUCCESS) {
-            // 保存系统语言（用于状态提示）
-            systemLocale = Locale.getDefault()
-
-            // 保存输出语言（用于AI回复）
-            val language = apiKeyManager.getOutputLanguage()
-            outputLocale = when (language) {
-                "zh-CN" -> Locale.CHINESE
-                "en-US" -> Locale.US
-                "ja-JP" -> Locale.JAPANESE
-                "ko-KR" -> Locale.KOREAN
-                "es-ES" -> Locale("es", "ES")
-                "fr-FR" -> Locale.FRENCH
-                else -> Locale.US
-            }
-
-            // 初始使用系统语言（状态提示用）
-            val result = tts?.setLanguage(systemLocale)
-            isTtsReady = result != TextToSpeech.LANG_MISSING_DATA &&
-                    result != TextToSpeech.LANG_NOT_SUPPORTED
-
-            tts?.setSpeechRate(1.1f)
-
-            if (!isTtsReady) {
-                tts?.setLanguage(Locale.getDefault())
-                isTtsReady = true
-            }
-            Log.d(TAG, "TTS initialized - system: $systemLocale, output: $outputLocale")
+        val packageName = selectedTtsPackage ?: "unknown"
+        Log.i(TAG, "TTS init status=$status package=$packageName")
+        if (status != TextToSpeech.SUCCESS) {
+            initializeNextTtsEngine()
+            return
         }
-        ttsInitLatch.countDown()
+
+        systemLocale = Locale.getDefault()
+        outputLocale = outputLocaleFor(apiKeyManager.getOutputLanguage())
+        if (!setTtsLanguage(systemLocale)) {
+            initializeNextTtsEngine()
+            return
+        }
+
+        tts?.setSpeechRate(1.1f)
+        isTtsReady = true
+        completeTtsInitialization()
+        Log.i(TAG, "TTS selected package=$packageName")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -187,19 +186,7 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
 
         scope.launch {
             try {
-                // Wait for TTS to initialize
-                withTimeoutOrNull(2000) {
-                    suspendCancellableCoroutine<Unit> { continuation ->
-                        if (isTtsReady) {
-                            continuation.resume(Unit)
-                        } else {
-                            Thread {
-                                ttsInitLatch.await()
-                                mainHandler.post { continuation.resume(Unit) }
-                            }.start()
-                        }
-                    }
-                }
+                awaitTtsReady(TTS_INITIALIZATION_TIMEOUT_MS)
 
                 // 1. Announce "正在识别"
                 val lookingText = getLocalizedString("looking")
@@ -360,40 +347,157 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
         return output
     }
 
-    private fun speak(text: String, useOutputLocale: Boolean = false) {
-        if (!isTtsReady || text.isBlank()) return
-        // 根据需要切换语言
-        tts?.setLanguage(if (useOutputLocale) outputLocale else systemLocale)
-        Log.d(TAG, "Speaking: $text (locale: ${if (useOutputLocale) outputLocale else systemLocale})")
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "qv_${System.currentTimeMillis()}")
+    private fun initializeTts() {
+        val configuredDefault = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.TTS_DEFAULT_SYNTH,
+        )
+        ttsCandidates = TtsEngineSelector.orderedCandidates(
+            configuredDefaultEngine = configuredDefault,
+            installedEngines = discoverTtsEngines(),
+        )
+        Log.i(TAG, "TTS configured default package=${configuredDefault ?: "none"}")
+        initializeNextTtsEngine()
     }
 
-    private suspend fun speakAndWait(text: String, useOutputLocale: Boolean = false) = suspendCancellableCoroutine<Unit> { continuation ->
-        if (!isTtsReady || text.isBlank()) {
-            continuation.resume(Unit)
-            return@suspendCancellableCoroutine
+    private fun discoverTtsEngines(): List<TtsEngineCandidate> = packageManager
+        .queryIntentServices(
+            Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE),
+            PackageManager.MATCH_ALL,
+        )
+        .map { resolveInfo ->
+            val serviceInfo = resolveInfo.serviceInfo
+            TtsEngineCandidate(
+                packageName = serviceInfo.packageName,
+                enabled = serviceInfo.enabled && serviceInfo.applicationInfo.enabled,
+            )
+        }
+        .distinctBy(TtsEngineCandidate::packageName)
+
+    private fun initializeNextTtsEngine() {
+        isTtsReady = false
+        val candidate = ttsCandidates.getOrNull(nextTtsCandidateIndex++)
+        if (candidate == null) {
+            selectedTtsPackage = null
+            Log.e(TAG, "No enabled TTS engine initialized; enable a Text-to-Speech engine in Android settings")
+            completeTtsInitialization()
+            return
         }
 
+        tts?.shutdown()
+        selectedTtsPackage = candidate.packageName
+        Log.i(TAG, "TTS initializing package=${candidate.packageName}")
+        tts = TextToSpeech(this, this, candidate.packageName)
+    }
+
+    private fun completeTtsInitialization() {
+        if (ttsInitializationFinished) return
+        ttsInitializationFinished = true
+        ttsInitLatch.countDown()
+    }
+
+    private suspend fun awaitTtsReady(timeoutMs: Long): Boolean {
+        if (isTtsReady) return true
+        withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<Unit> { continuation ->
+                Thread {
+                    ttsInitLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                    mainHandler.post {
+                        if (continuation.isActive) continuation.resume(Unit)
+                    }
+                }.start()
+            }
+        }
+        return isTtsReady
+    }
+
+    private fun outputLocaleFor(language: String): Locale = when (language) {
+        "zh-CN" -> Locale.CHINESE
+        "en-US" -> Locale.US
+        "ja-JP" -> Locale.JAPANESE
+        "ko-KR" -> Locale.KOREAN
+        "es-ES" -> Locale("es", "ES")
+        "fr-FR" -> Locale.FRENCH
+        else -> Locale.US
+    }
+
+    private fun setTtsLanguage(locale: Locale): Boolean {
+        val result = tts?.setLanguage(locale) ?: TextToSpeech.ERROR
+        val available = result >= TextToSpeech.LANG_AVAILABLE
+        Log.i(
+            TAG,
+            "TTS language availability package=${selectedTtsPackage ?: "none"} locale=$locale result=$result available=$available",
+        )
+        return available
+    }
+
+    private fun prepareTtsLanguage(useOutputLocale: Boolean): Boolean {
+        val targetLocale = if (useOutputLocale) outputLocale else systemLocale
+        if (setTtsLanguage(targetLocale)) return true
+        if (targetLocale == systemLocale || !setTtsLanguage(systemLocale)) return false
+
+        Log.w(TAG, "TTS output locale unavailable; using system locale package=${selectedTtsPackage ?: "none"}")
+        return true
+    }
+
+    private fun speak(text: String, useOutputLocale: Boolean = false) {
+        if (!isTtsReady || text.isBlank() || !prepareTtsLanguage(useOutputLocale)) return
         val utteranceId = "qv_${System.currentTimeMillis()}"
+        val result = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId) ?: TextToSpeech.ERROR
+        Log.i(TAG, "TTS speak enqueue result=$result package=${selectedTtsPackage ?: "none"}")
+        if (result != TextToSpeech.SUCCESS) {
+            Log.e(TAG, "TTS speak enqueue failed package=${selectedTtsPackage ?: "none"}")
+        }
+    }
 
-        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(id: String?) {}
-            override fun onDone(id: String?) {
-                if (id == utteranceId && continuation.isActive) {
-                    continuation.resume(Unit)
+    private suspend fun speakAndWait(text: String, useOutputLocale: Boolean = false) {
+        if (text.isBlank() || (!isTtsReady && !awaitTtsReady(TTS_INITIALIZATION_TIMEOUT_MS))) return
+        if (!prepareTtsLanguage(useOutputLocale)) return
+        val engine = tts ?: return
+        val utteranceId = "qv_${System.currentTimeMillis()}"
+        val completion = TtsUtteranceCompletion()
+
+        val outcome = withTimeoutOrNull(TTS_UTTERANCE_TIMEOUT_MS) {
+            suspendCancellableCoroutine<TtsUtteranceOutcome> { continuation ->
+                fun complete(outcome: TtsUtteranceOutcome) {
+                    if (completion.tryComplete(outcome) && continuation.isActive) {
+                        continuation.resume(outcome)
+                    }
+                }
+
+                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(id: String?) = Unit
+
+                    override fun onDone(id: String?) {
+                        if (id == utteranceId) {
+                            Log.i(TAG, "TTS utterance done package=${selectedTtsPackage ?: "none"}")
+                            complete(TtsUtteranceOutcome.DONE)
+                        }
+                    }
+
+                    override fun onError(id: String?) {
+                        if (id == utteranceId) {
+                            Log.e(TAG, "TTS utterance error package=${selectedTtsPackage ?: "none"}")
+                            complete(TtsUtteranceOutcome.ERROR)
+                        }
+                    }
+                })
+
+                val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+                Log.i(TAG, "TTS speak enqueue result=$result package=${selectedTtsPackage ?: "none"}")
+                if (result != TextToSpeech.SUCCESS) {
+                    Log.e(TAG, "TTS speak enqueue failed package=${selectedTtsPackage ?: "none"}")
+                    complete(TtsUtteranceOutcome.ENQUEUE_ERROR)
                 }
             }
-            override fun onError(id: String?) {
-                if (id == utteranceId && continuation.isActive) {
-                    continuation.resume(Unit)
-                }
-            }
-        })
+        } ?: run {
+            completion.tryComplete(TtsUtteranceOutcome.TIMEOUT)
+            completion.outcome ?: TtsUtteranceOutcome.TIMEOUT
+        }
 
-        // 根据需要切换语言
-        tts?.setLanguage(if (useOutputLocale) outputLocale else systemLocale)
-        Log.d(TAG, "Speaking (wait): $text (locale: ${if (useOutputLocale) outputLocale else systemLocale})")
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (outcome == TtsUtteranceOutcome.TIMEOUT) {
+            Log.w(TAG, "TTS utterance timeout package=${selectedTtsPackage ?: "none"}")
+        }
     }
 
     private fun getLocalizedString(key: String): String {

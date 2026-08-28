@@ -371,7 +371,7 @@ class WakeWordService : Service() {
                     "Wake word listening",
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
-                    description = "Listening for Lake, 小乐, or alaya"
+                    description = "Listening for 小乐"
                     setShowBadge(false)
                 },
             )
@@ -394,7 +394,7 @@ class WakeWordService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Quick Vision Active")
-            .setContentText("Listening for Lake / 小乐 / alaya")
+            .setContentText("Listening for 小乐")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(contentIntent)
             .addAction(android.R.drawable.ic_media_pause, "Stop", stopIntent)

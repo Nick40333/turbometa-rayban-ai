@@ -33,7 +33,7 @@
     <string name="feature_liveai_title">Live AI</string>
     <string name="feature_liveai_subtitle">Real-time AI Conversation</string>
     <string name="feature_quickvision_title">Quick Vision</string>
-    <string name="feature_quickvision_subtitle">Say \"Lake\", \"小乐\", or \"alaya\" to trigger Quick Vision</string>
+    <string name="feature_quickvision_subtitle">Say \"小乐\" to trigger Quick Vision</string>
     <string name="feature_translate_title">Real-time Translation</string>
     <string name="feature_translate_subtitle">Coming Soon</string>
     <string name="feature_leaneat_title">LeanEat</string>
@@ -305,7 +305,7 @@
     <string name="wakeword_detection">Wake Word Detection</string>
     <string name="wakeword_enabled">Wake Word Enabled</string>
     <string name="wakeword_disabled">Wake Word Disabled</string>
-    <string name="wakeword_enabled_desc">Say \"Lake\", \"小乐\", or \"alaya\" to trigger Quick Vision</string>
+    <string name="wakeword_enabled_desc">Say \"小乐\" to trigger Quick Vision</string>
     <string name="wakeword_disabled_desc">Wake word detection is off</string>
     <string name="wakeword_starting_desc">Starting wake word listening…</string>
     <string name="wakeword_unavailable_desc">Wake word detection is enabled but not currently listening</string>
