@@ -181,6 +181,9 @@
     <string name="vision_model">视觉模型</string>
     <string name="select_vision_model">选择视觉模型</string>
     <string name="search_models">搜索模型…</string>
+    <string name="custom_model_id">自定义模型 ID</string>
+    <string name="custom_model_id_hint">请输入当前服务区域可用的模型 ID</string>
+    <string name="use_custom_model">使用此模型</string>
     <string name="vision_capable_only">仅显示视觉模型</string>
     <string name="output_language">输出语言</string>
     <string name="select_language">选择语言</string>
@@ -295,26 +298,19 @@
     <string name="apikey_get_openrouter">前往 OpenRouter 获取</string>
     <string name="apikey_get_google">前往 Google AI Studio 获取</string>
 
-    <!-- Picovoice / Quick Vision -->
+    <!-- Wake word / Quick Vision -->
     <string name="settings_quickvision">快速识图</string>
-    <string name="settings_picovoice">Picovoice 唤醒词</string>
-    <string name="picovoice_accesskey">Picovoice Access Key</string>
-    <string name="picovoice_accesskey_hint">输入您的 Picovoice Access Key</string>
-    <string name="picovoice_enabled">唤醒词已启用</string>
-    <string name="picovoice_disabled">唤醒词已禁用</string>
-    <string name="picovoice_start">开始监听</string>
-    <string name="picovoice_stop">停止监听</string>
-    <string name="picovoice_get_key">从 Picovoice Console 获取免费密钥</string>
-    <string name="picovoice_description">说 \"Jarvis\" 触发快速识图</string>
-    <string name="picovoice_not_configured">Access Key 未配置</string>
-    <string name="picovoice_configured">Access Key 已配置</string>
     <string name="wakeword_detection">唤醒词检测</string>
-    <string name="wakeword_enabled_desc">说 \"Jarvis\" 触发快速识图</string>
+    <string name="wakeword_enabled">唤醒词已启用</string>
+    <string name="wakeword_disabled">唤醒词已禁用</string>
+    <string name="wakeword_enabled_desc">说“小乐”触发快速识图</string>
     <string name="wakeword_disabled_desc">唤醒词检测已关闭</string>
+    <string name="wakeword_starting_desc">正在启动唤醒词监听…</string>
+    <string name="wakeword_unavailable_desc">唤醒词检测已启用，但当前未在监听</string>
     <string name="background_running">后台运行</string>
     <string name="background_running_desc">允许应用在后台运行</string>
     <string name="feature_quickvision_title">快速识图</string>
-    <string name="feature_quickvision_subtitle">说 \"Jarvis\" 快速识图</string>
+    <string name="feature_quickvision_subtitle">说“小乐”触发快速识图</string>
 
     <!-- Quick Vision Mode Settings -->
     <string name="quickvision_mode_settings">快速识图设置</string>

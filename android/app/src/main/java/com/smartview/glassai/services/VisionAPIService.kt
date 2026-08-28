@@ -10,6 +10,7 @@ import com.smartview.glassai.managers.AlibabaEndpoint
 import com.smartview.glassai.managers.APIProvider
 import com.smartview.glassai.managers.APIProviderManager
 import com.smartview.glassai.managers.QuickVisionModeManager
+import com.smartview.glassai.managers.VisionModelConfig
 import com.smartview.glassai.utils.APIKeyManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -32,15 +33,6 @@ class VisionAPIService(
 ) {
     companion object {
         private const val TAG = "VisionAPIService"
-
-        // Provider-specific URLs
-        const val ALIBABA_BEIJING_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        const val ALIBABA_SINGAPORE_URL = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
-        const val OPENROUTER_URL = "https://openrouter.ai/api/v1"
-
-        // Default Models
-        const val DEFAULT_ALIBABA_MODEL = "qwen-vl-plus"
-        const val DEFAULT_OPENROUTER_MODEL = "google/gemini-3-flash-preview"
     }
 
     private val client = OkHttpClient.Builder()
@@ -60,13 +52,7 @@ class VisionAPIService(
         get() = providerManager.alibabaEndpoint.value
 
     private val baseURL: String
-        get() = when (currentProvider) {
-            APIProvider.ALIBABA -> when (alibabaEndpoint) {
-                AlibabaEndpoint.BEIJING -> ALIBABA_BEIJING_URL
-                AlibabaEndpoint.SINGAPORE -> ALIBABA_SINGAPORE_URL
-            }
-            APIProvider.OPENROUTER -> OPENROUTER_URL
-        }
+        get() = providerManager.currentBaseURL
 
     private val apiKey: String?
         get() = when (currentProvider) {
@@ -112,7 +98,11 @@ class VisionAPIService(
 
             if (!response.isSuccessful) {
                 Log.e(TAG, "API Error: ${response.code} - $responseBody")
-                return@withContext Result.failure(VisionAPIError.APIError("API Error: ${response.code} - $responseBody"))
+                return@withContext Result.failure(
+                    VisionAPIError.APIError(
+                        VisionModelConfig.userFacingError(response.code, responseBody)
+                    )
+                )
             }
 
             if (responseBody.isNullOrEmpty()) {

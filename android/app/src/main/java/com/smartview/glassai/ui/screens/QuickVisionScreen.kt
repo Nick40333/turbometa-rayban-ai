@@ -97,7 +97,7 @@ fun QuickVisionScreen(
     val captureFailedText = stringResource(R.string.capture_failed)
     val analysisFailedText = stringResource(R.string.analysis_failed)
     val stopSpeakingText = stringResource(R.string.liveai_stop)
-    val jarvisTipText = stringResource(R.string.picovoice_description)
+    val wakeWordTipText = stringResource(R.string.wakeword_enabled_desc)
 
     // Initialize TTS
     DisposableEffect(Unit) {
@@ -620,7 +620,7 @@ fun QuickVisionScreen(
 
             Spacer(modifier = Modifier.height(AppSpacing.extraLarge))
 
-            // Jarvis tip
+            // Wake-word tip
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(AppRadius.medium),
@@ -642,7 +642,7 @@ fun QuickVisionScreen(
                     )
                     Spacer(modifier = Modifier.width(AppSpacing.small))
                     Text(
-                        text = jarvisTipText,
+                        text = wakeWordTipText,
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.7f)
                     )
