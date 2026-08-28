@@ -25,6 +25,7 @@ import com.smartview.glassai.services.wakeword.SherpaWakeWordEngine
 import com.smartview.glassai.services.wakeword.WakeWord
 import com.smartview.glassai.services.wakeword.WakeWordEngine
 import com.smartview.glassai.services.wakeword.WakeWordGate
+import com.smartview.glassai.services.wakeword.WakeWordGateDecision
 import com.smartview.glassai.services.wakeword.WakeWordListeningStatus
 import com.smartview.glassai.services.wakeword.WAKE_WORD_ENABLED_KEY
 import com.smartview.glassai.services.wakeword.WAKE_WORD_PREFS_NAME
@@ -37,12 +38,17 @@ internal fun dispatchWakeWord(
     gate: WakeWordGate,
     nowMs: Long,
     dispatch: () -> Unit,
+    onGateDecision: (WakeWordGateDecision) -> Unit = {},
+    onSuccess: () -> Unit = {},
     onFailure: (Exception) -> Unit = {},
 ): Boolean {
-    if (!gate.tryAcquire(nowMs)) return false
+    val decision = gate.tryAcquireWithDecision(nowMs)
+    onGateDecision(decision)
+    if (decision != WakeWordGateDecision.ACCEPTED) return false
 
     return try {
         dispatch()
+        onSuccess()
         true
     } catch (error: Exception) {
         gate.release()
@@ -102,6 +108,7 @@ class WakeWordService : Service() {
             val status = intent?.getStringExtra(QuickVisionService.EXTRA_STATUS)
             if (isTerminalQuickVisionStatus(status)) {
                 gate.release()
+                Log.i(TAG, "Wake word gate released after Quick Vision status=$status")
             }
         }
     }
@@ -262,7 +269,19 @@ class WakeWordService : Service() {
                     startService(quickVisionIntent)
                 }
             },
-            onFailure = { error -> Log.e(TAG, "Failed to dispatch Quick Vision", error) },
+            onGateDecision = { decision ->
+                if (decision == WakeWordGateDecision.ACCEPTED) {
+                    Log.i(TAG, "Wake word gate accepted label=${wakeWord.name}")
+                } else {
+                    Log.i(TAG, "Wake word gate rejected label=${wakeWord.name} reason=$decision")
+                }
+            },
+            onSuccess = {
+                Log.i(TAG, "Wake word Quick Vision dispatch succeeded label=${wakeWord.name}")
+            },
+            onFailure = { error ->
+                Log.e(TAG, "Wake word Quick Vision dispatch failed label=${wakeWord.name}", error)
+            },
         )
     }
 

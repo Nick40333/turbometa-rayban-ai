@@ -22,6 +22,18 @@ class WakeWordGateTest {
     }
 
     @Test
+    fun `gate exposes whether a rejected detection is busy or debounced`() {
+        val busyGate = WakeWordGate(10_000)
+        assertEquals(WakeWordGateDecision.ACCEPTED, busyGate.tryAcquireWithDecision(20_000))
+        assertEquals(WakeWordGateDecision.BUSY, busyGate.tryAcquireWithDecision(31_000))
+
+        val debounceGate = WakeWordGate(10_000)
+        assertEquals(WakeWordGateDecision.ACCEPTED, debounceGate.tryAcquireWithDecision(20_000))
+        debounceGate.release()
+        assertEquals(WakeWordGateDecision.DEBOUNCED, debounceGate.tryAcquireWithDecision(29_999))
+    }
+
+    @Test
     fun `release still honors debounce then allows later detection`() {
         val gate = WakeWordGate(10_000)
         assertTrue(gate.tryAcquire(20_000))

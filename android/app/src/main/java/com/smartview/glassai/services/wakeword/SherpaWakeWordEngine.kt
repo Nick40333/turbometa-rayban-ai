@@ -1,6 +1,7 @@
 package com.smartview.glassai.services.wakeword
 
 import android.content.res.AssetManager
+import android.util.Log
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.KeywordSpotter
 import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
@@ -21,7 +22,9 @@ class SherpaWakeWordEngine(assets: AssetManager) : WakeWordEngine {
             val keyword = spotter.getResult(stream).keyword
             if (keyword.isNotBlank()) {
                 spotter.reset(stream)
-                return WakeWord.fromEngineResult(keyword)
+                return WakeWord.fromEngineResult(keyword)?.also { wakeWord ->
+                    Log.i(TAG, "Wake word detected label=${wakeWord.name}")
+                }
             }
         }
 
@@ -39,6 +42,7 @@ class SherpaWakeWordEngine(assets: AssetManager) : WakeWordEngine {
     }
 
     private companion object {
+        const val TAG = "SherpaWakeWordEngine"
         const val SAMPLE_RATE = 16_000
 
         val config = KeywordSpotterConfig(
