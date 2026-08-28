@@ -19,7 +19,6 @@ appcompat = "1.7.0"
 coreKtx = "1.13.0"
 exifinterface = "1.3.7"
 kotlinxCollectionsImmutable = "0.3.7"
-picovoice = "3.0.3"
 rtmpClient = "2.2.6"
 
 [libraries]
@@ -75,9 +74,6 @@ coil-compose = { group = "io.coil-kt", name = "coil-compose", version.ref = "coi
 
 # Collections
 kotlinx-collections-immutable = { group = "org.jetbrains.kotlinx", name = "kotlinx-collections-immutable", version.ref = "kotlinxCollectionsImmutable" }
-
-# Picovoice Wake Word Detection
-picovoice-porcupine = { group = "ai.picovoice", name = "porcupine-android", version.ref = "picovoice" }
 
 # RTMP Streaming (old version to avoid Compose conflicts)
 rtmp-client = { group = "com.github.pedroSG94.rtmp-rtsp-stream-client-java", name = "rtplibrary", version.ref = "rtmpClient" }

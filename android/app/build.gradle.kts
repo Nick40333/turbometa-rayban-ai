@@ -176,9 +176,6 @@ dependencies {
     // Collections
     implementation(libs.kotlinx.collections.immutable)
 
-    // Picovoice Wake Word Detection
-    implementation(libs.picovoice.porcupine)
-
     // Offline sherpa-onnx wake word runtime
     implementation(files("libs/sherpa-onnx-1.13.6.aar"))
 

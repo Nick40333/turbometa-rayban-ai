@@ -167,7 +167,7 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
         tts?.stop()
         tts?.shutdown()
 
-        // Broadcast finished so PorcupineWakeWordService can reset isProcessing
+        // Broadcast completion so WakeWordService can release its busy gate.
         broadcastStatus("finished")
         super.onDestroy()
     }
