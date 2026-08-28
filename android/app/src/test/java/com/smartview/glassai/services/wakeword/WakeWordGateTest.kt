@@ -1,7 +1,10 @@
 package com.smartview.glassai.services.wakeword
 
+import com.smartview.glassai.services.ZeroReadBackoff
+import com.smartview.glassai.services.dispatchWakeWord
 import com.smartview.glassai.services.isTerminalQuickVisionStatus
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -45,5 +48,33 @@ class WakeWordGateTest {
         if (isTerminalQuickVisionStatus("error")) gate.release()
 
         assertTrue(gate.tryAcquire(30_000))
+    }
+
+    @Test
+    fun `Quick Vision dispatch failure releases gate after debounce`() {
+        val gate = WakeWordGate(10_000)
+
+        assertFalse(
+            dispatchWakeWord(
+                gate = gate,
+                nowMs = 20_000,
+                dispatch = { throw IllegalStateException("Quick Vision start failed") },
+            ),
+        )
+
+        assertTrue(gate.tryAcquire(30_000))
+    }
+
+    @Test
+    fun `zero audio reads use bounded backoff and reset after audio arrives`() {
+        val backoff = ZeroReadBackoff(maxDelayMs = 64)
+
+        assertEquals(1L, backoff.nextDelayMs())
+        assertEquals(2L, backoff.nextDelayMs())
+        repeat(10) { backoff.nextDelayMs() }
+        assertEquals(64L, backoff.nextDelayMs())
+
+        backoff.reset()
+        assertEquals(1L, backoff.nextDelayMs())
     }
 }

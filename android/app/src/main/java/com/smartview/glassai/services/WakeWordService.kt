@@ -29,6 +29,40 @@ import com.smartview.glassai.services.wakeword.WakeWordGate
 internal fun isTerminalQuickVisionStatus(status: String?): Boolean =
     status == "finished" || status == "error"
 
+internal fun dispatchWakeWord(
+    gate: WakeWordGate,
+    nowMs: Long,
+    dispatch: () -> Unit,
+    onFailure: (Exception) -> Unit = {},
+): Boolean {
+    if (!gate.tryAcquire(nowMs)) return false
+
+    return try {
+        dispatch()
+        true
+    } catch (error: Exception) {
+        gate.release()
+        onFailure(error)
+        false
+    }
+}
+
+internal class ZeroReadBackoff(private val maxDelayMs: Long = 64L) {
+    private var nextDelayMs = 1L
+
+    init {
+        require(maxDelayMs > 0) { "maxDelayMs must be positive" }
+    }
+
+    fun nextDelayMs(): Long = nextDelayMs.also {
+        nextDelayMs = (nextDelayMs * 2).coerceAtMost(maxDelayMs)
+    }
+
+    fun reset() {
+        nextDelayMs = 1L
+    }
+}
+
 class WakeWordService : Service() {
 
     companion object {
@@ -80,8 +114,7 @@ class WakeWordService : Service() {
             return START_NOT_STICKY
         }
 
-        startWakeWordDetection()
-        return START_STICKY
+        return if (startWakeWordDetection()) START_STICKY else START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -91,25 +124,24 @@ class WakeWordService : Service() {
         super.onDestroy()
     }
 
-    private fun startWakeWordDetection() {
-        synchronized(lifecycleLock) {
-            if (listening) return
+    private fun startWakeWordDetection(): Boolean = synchronized(lifecycleLock) {
+            if (listening) return@synchronized true
 
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
                 PackageManager.PERMISSION_GRANTED
             ) {
                 Log.e(TAG, "Microphone permission not granted")
                 stopSelf()
-                return
+                return@synchronized false
             }
 
-            startForeground(NOTIFICATION_ID, createNotification())
-
-            var unownedEngine: WakeWordEngine? = null
-            var unownedRecord: AudioRecord? = null
+            var wakeWordEngine: WakeWordEngine? = null
+            var record: AudioRecord? = null
             try {
-                val wakeWordEngine = SherpaWakeWordEngine(assets)
-                unownedEngine = wakeWordEngine
+                startForeground(NOTIFICATION_ID, createNotification())
+
+                val initializedEngine = SherpaWakeWordEngine(assets)
+                wakeWordEngine = initializedEngine
                 val minBufferSize = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
@@ -117,45 +149,60 @@ class WakeWordService : Service() {
                 )
                 check(minBufferSize > 0) { "Unable to determine microphone buffer size: $minBufferSize" }
 
-                val record = AudioRecord(
+                val initializedRecord = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                     maxOf(minBufferSize * 2, CHUNK_SAMPLES * Short.SIZE_BYTES),
                 )
-                unownedRecord = record
-                check(record.state == AudioRecord.STATE_INITIALIZED) { "Unable to initialize microphone" }
+                record = initializedRecord
+                check(initializedRecord.state == AudioRecord.STATE_INITIALIZED) { "Unable to initialize microphone" }
 
-                engine = wakeWordEngine
-                audioRecord = record
+                initializedRecord.startRecording()
+                engine = initializedEngine
+                audioRecord = initializedRecord
                 listening = true
-                record.startRecording()
                 listeningThread = Thread(
-                    { listenForWakeWords(record, wakeWordEngine) },
+                    { listenForWakeWords(initializedRecord, initializedEngine) },
                     "WakeWordListener",
                 ).also(Thread::start)
+                true
             } catch (error: Exception) {
                 Log.e(TAG, "Failed to start wake word detection", error)
-                if (audioRecord !== unownedRecord) unownedRecord?.runCatching { release() }
-                if (engine !== unownedEngine) unownedEngine?.runCatching { close() }
-                stopListeningResources()
+                listening = false
+                if (audioRecord === record) audioRecord = null
+                if (engine === wakeWordEngine) engine = null
+                listeningThread = null
+                record?.runCatching { stop() }
+                record?.runCatching { release() }
+                wakeWordEngine?.runCatching { close() }
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
+                false
             }
         }
-    }
 
     private fun listenForWakeWords(record: AudioRecord, wakeWordEngine: WakeWordEngine) {
         val pcm = ShortArray(CHUNK_SAMPLES)
+        val zeroReadBackoff = ZeroReadBackoff()
         try {
             while (listening) {
                 val count = record.read(pcm, 0, pcm.size, AudioRecord.READ_BLOCKING)
-                if (count == 0) continue
+                if (count == 0) {
+                    try {
+                        Thread.sleep(zeroReadBackoff.nextDelayMs())
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                    continue
+                }
                 if (count < 0) {
                     if (listening) Log.e(TAG, "Wake word microphone read failed: $count")
                     break
                 }
+                zeroReadBackoff.reset()
 
                 val samples = FloatArray(count) { index -> pcm[index] / 32768.0f }
                 val wakeWord = wakeWordEngine.accept(samples) ?: continue
@@ -165,28 +212,36 @@ class WakeWordService : Service() {
             if (listening) Log.e(TAG, "Wake word microphone stopped unexpectedly", error)
         } catch (error: Exception) {
             if (listening) Log.e(TAG, "Wake word listener failed", error)
+        } finally {
+            wakeWordEngine.runCatching { close() }
+                .onFailure { Log.e(TAG, "Failed to close wake word engine", it) }
         }
 
         if (listening) stopSelf()
     }
 
     private fun onWakeWordDetected(wakeWord: WakeWord) {
-        if (!gate.tryAcquire(SystemClock.elapsedRealtime())) return
+        dispatchWakeWord(
+            gate = gate,
+            nowMs = SystemClock.elapsedRealtime(),
+            dispatch = {
+                sendBroadcast(
+                    Intent(ACTION_WAKE_WORD_DETECTED)
+                        .putExtra(EXTRA_WAKE_WORD, wakeWord.name)
+                        .setPackage(packageName),
+                )
 
-        sendBroadcast(
-            Intent(ACTION_WAKE_WORD_DETECTED)
-                .putExtra(EXTRA_WAKE_WORD, wakeWord.name)
-                .setPackage(packageName),
+                val quickVisionIntent = Intent(this, QuickVisionService::class.java).apply {
+                    action = QuickVisionService.ACTION_CAPTURE_AND_ANALYZE
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(quickVisionIntent)
+                } else {
+                    startService(quickVisionIntent)
+                }
+            },
+            onFailure = { error -> Log.e(TAG, "Failed to dispatch Quick Vision", error) },
         )
-
-        val quickVisionIntent = Intent(this, QuickVisionService::class.java).apply {
-            action = QuickVisionService.ACTION_CAPTURE_AND_ANALYZE
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(quickVisionIntent)
-        } else {
-            startService(quickVisionIntent)
-        }
     }
 
     private fun stopWakeWordDetection() {
@@ -206,13 +261,20 @@ class WakeWordService : Service() {
 
             val worker = listeningThread
             listeningThread = null
-            val wakeWordEngine = engine
             engine = null
-            worker to wakeWordEngine
+            worker
         }
 
-        resources.first?.runCatching { join(WORKER_JOIN_TIMEOUT_MS) }
-        resources.second?.runCatching { close() }
+        resources?.let { worker ->
+            val completed = runCatching {
+                worker.join(WORKER_JOIN_TIMEOUT_MS)
+                !worker.isAlive
+            }.getOrElse {
+                Log.e(TAG, "Interrupted while waiting for wake word worker", it)
+                false
+            }
+            if (!completed) Log.w(TAG, "Wake word worker did not stop before timeout")
+        }
     }
 
     private fun registerQuickVisionStatusReceiver() {
