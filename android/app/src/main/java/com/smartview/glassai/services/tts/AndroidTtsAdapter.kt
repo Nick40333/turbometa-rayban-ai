@@ -16,10 +16,10 @@ class AndroidTtsEngineFactory(
 private class AndroidTtsEngine(
     private val textToSpeech: TextToSpeech,
 ) : TtsEngine {
-    // Android exposes the public default-engine identity, but no public current-engine getter.
-    // The coordinator rejects a candidate when this framework-reported package differs.
+    // Android exposes no public current-engine identity for this explicit instance.
+    // Do not substitute the user-configured default engine: it is not the active engine.
     override val currentEngine: String?
-        get() = textToSpeech.defaultEngine
+        get() = null
 
     override var utteranceListener: TtsUtteranceListener? = null
         set(value) {

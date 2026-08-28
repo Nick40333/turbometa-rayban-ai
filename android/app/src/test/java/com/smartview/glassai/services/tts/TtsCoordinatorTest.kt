@@ -63,7 +63,7 @@ class TtsCoordinatorTest {
     @Test
     fun `engine that internally falls back to another package is rejected`() {
         val scheduler = FakeScheduler()
-        val mismatched = FakeEngine("engine.fallback")
+        val mismatched = FakeEngine("engine.requested", currentEngine = "engine.fallback")
         val selected = FakeEngine("engine.selected")
         val factory = FakeFactory(listOf(mismatched, selected))
         val coordinator = coordinator(factory, scheduler, listOf("engine.requested", "engine.selected"))
@@ -74,6 +74,21 @@ class TtsCoordinatorTest {
 
         assertTrue(mismatched.shutdownCalled)
         assertEquals("engine.selected", coordinator.selectedPackage)
+    }
+
+    @Test
+    fun `unknown engine identity accepts a successful explicit candidate`() {
+        val scheduler = FakeScheduler()
+        val engine = FakeEngine("engine.a", currentEngine = null)
+        val factory = FakeFactory(listOf(engine))
+        val coordinator = coordinator(factory, scheduler, listOf("engine.a"))
+
+        coordinator.start()
+        factory.init("engine.a", TtsStatus.SUCCESS)
+
+        assertTrue(coordinator.isReady)
+        assertEquals("engine.a", coordinator.selectedPackage)
+        assertFalse(engine.shutdownCalled)
     }
 
     @Test
@@ -209,15 +224,14 @@ class TtsCoordinatorTest {
         engines: List<FakeEngine>,
         private val invokeInitBeforeReturn: Boolean = false,
     ) : TtsEngineFactory {
-        private val enginesByPackage = engines.associateBy(FakeEngine::reportedEngine)
+        private val enginesByPackage = engines.associateBy(FakeEngine::requestedPackage)
         private val callbacks = mutableMapOf<String, (Int) -> Unit>()
         val requestedPackages = mutableListOf<String>()
 
         override fun create(requestedPackage: String, onInit: (Int) -> Unit): TtsEngine {
             requestedPackages += requestedPackage
             callbacks[requestedPackage] = onInit
-            val engine = enginesByPackage[requestedPackage]
-                ?: enginesByPackage.values.first { it.reportedEngine == "engine.fallback" }
+            val engine = enginesByPackage.getValue(requestedPackage)
             if (invokeInitBeforeReturn) onInit(TtsStatus.SUCCESS)
             return engine
         }
@@ -228,9 +242,9 @@ class TtsCoordinatorTest {
     }
 
     private class FakeEngine(
-        val reportedEngine: String,
+        val requestedPackage: String,
+        override val currentEngine: String? = requestedPackage,
     ) : TtsEngine {
-        override val currentEngine: String = reportedEngine
         override var utteranceListener: TtsUtteranceListener? = null
             set(value) {
                 listenerSetCount += 1

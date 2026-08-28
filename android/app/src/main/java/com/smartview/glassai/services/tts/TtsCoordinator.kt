@@ -206,7 +206,7 @@ class TtsCoordinator(
             rejectAttempt(attempt, "init_status_$status")
             return
         }
-        if (engine.currentEngine != attempt.requestedPackage) {
+        if (engine.currentEngine != null && engine.currentEngine != attempt.requestedPackage) {
             rejectAttempt(attempt, "current_engine_mismatch")
             return
         }

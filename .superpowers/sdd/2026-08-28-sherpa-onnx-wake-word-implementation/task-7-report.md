@@ -25,7 +25,7 @@ The review hardening moves all asynchronous TTS behavior into `TtsCoordinator`. 
 
 A candidate is accepted only after both the system prompt locale and configured result locale are supported. For `zh-CN`, the configured result locale is `Locale.SIMPLIFIED_CHINESE`; no system-language fallback is used for a Chinese result. The coordinator installs one listener per selected engine, owns matching utterance IDs, handles enqueue failure, timeout, cancellation, and duplicate callbacks exactly once, and is used by the service for bounded terminal error/no-image/no-device narration before stopping.
 
-Android's public `TextToSpeech` API exposes `getDefaultEngine()`, not a current-engine getter. The Android adapter supplies that public framework-reported identity to the coordinator's mismatch check; the unit fake verifies the rejection path. This cannot independently prove an undocumented internal fallback on a multi-engine device, so the post-review OPPO run must confirm the selected-package and candidate-rejection logs. On the recorded OPPO state there is one enabled candidate, `com.iflytek.speechsuite`.
+Android's public `TextToSpeech` API exposes `getDefaultEngine()`, not a current-engine getter. The Android adapter therefore reports active-engine identity as unknown rather than falsely treating the user's default package as this explicit instance's identity. The coordinator skips only that comparison when identity is unknown, while retaining mismatch rejection for adapters that can genuinely report identity; the fake-engine contract covers both paths. This cannot independently prove an undocumented internal fallback on a multi-engine device, so the post-review OPPO run must confirm the selected-package and candidate-rejection logs. On the recorded OPPO state there is one enabled candidate, `com.iflytek.speechsuite`.
 
 TTS event logs are event-only: configured/selected package, init status, language result/availability, enqueue result, completion/error, and timeout. They exclude the utterance text, vision result, audio, credentials, and other secrets. `speakAndWait` now waits for the matching utterance `onDone`/`onError` callback, treats enqueue failure as terminal, and returns after a bounded 30-second timeout when callbacks never arrive.
 
@@ -62,14 +62,14 @@ Full verification, using JDK 17 and the existing `S:` worktree mapping:
 .\gradlew.bat clean verifyWakeWordAssets testDebugUnitTest compileDebugKotlin assembleDebug --no-daemon --no-configuration-cache --no-build-cache
 ```
 
-Result: `BUILD SUCCESSFUL in 34s`; 44 tasks executed. Wake-word assets verified, all debug unit tests passed, Kotlin compilation succeeded, and the debug APK assembled. Existing project deprecation warnings remain in unrelated Bluetooth, RTMP, Compose icon, and theme code.
+Result: `BUILD SUCCESSFUL in 30s`; 44 tasks executed. Wake-word assets verified, all debug unit tests passed, Kotlin compilation succeeded, and the debug APK assembled. Existing project deprecation warnings remain in unrelated Bluetooth, RTMP, Compose icon, and theme code.
 
 TDD evidence for this phase:
 
 - New `TtsEngineSelectorTest` and `TtsUtteranceCompletionTest` were first run RED because their pure production types did not exist; after implementation they passed.
 - The updated `WakeWordTest` and `WakeWordCopyContractTest` were first run RED against the prior three-label policy and copy; after the single-keyword change they passed.
 - The selector contract covers enabled configured preference, deterministic enabled fallback, and no enabled engine. The completion contract covers exactly-once done/error terminal completion and the timeout terminal state.
-- The review's `TtsCoordinatorTest` was first run RED because the coordinator interfaces and outcomes did not exist. Its fake-engine behavior tests now cover callback-before-constructor-return ownership, stale callbacks, per-candidate timeout fallback, engine mismatch, destruction during initialization, both-locale acceptance, matching/wrong utterance IDs, enqueue error, timeout, cancellation, duplicate completion, and listener non-replacement.
+- The review's `TtsCoordinatorTest` was first run RED because the coordinator interfaces and outcomes did not exist. Its fake-engine behavior tests now cover callback-before-constructor-return ownership, stale callbacks, per-candidate timeout fallback, reported engine mismatch, unknown identity acceptance, destruction during initialization, both-locale acceptance, matching/wrong utterance IDs, enqueue error, timeout, cancellation, duplicate completion, and listener non-replacement.
 
 An initial clean verification launched from the physical path containing Chinese characters made Gradle's test executor report `ClassNotFoundException` for every compiled test class, including unrelated pre-existing tests. The `.class` files were present, and a clean rerun from the existing ASCII `S:\android` mapping executed the entire suite successfully. This is a workspace path/tooling boundary, not a test or product-source failure.
 
