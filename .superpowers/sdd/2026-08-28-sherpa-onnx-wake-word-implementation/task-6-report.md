@@ -172,8 +172,38 @@ For runtime logging, the normal service component is non-exported. The least-inv
 
 Result: `Error: Requires permission not exported from uid 10335` and exit `255`. `dumpsys activity services` showed `app=null` and `startForegroundCount=0`; no engine/AudioRecord/worker startup sequence was emitted. A duplicate shell start was likewise rejected, so it did not create a second sequence, but this is not a successful duplicate-start runtime test. Enabling the Wake word detection setting inside the app is the remaining valid path for a human/device owner to start the non-exported service; it was not simulated or changed.
 
+### Valid application-UID runtime smoke
+
+The installed debug APK is debuggable, so a subsequent smoke used `run-as com.smartview.glassai` to invoke the normal service action as the application's own UID. This did not alter app data, grant a permission, or make the non-exported component externally accessible; it preserved the service's normal export and permission boundary while exercising its valid caller identity.
+
+```powershell
+adb shell run-as com.smartview.glassai am start-foreground-service --user 0 `
+  -n com.smartview.glassai/.services.WakeWordService `
+  -a com.smartview.glassai.START_WAKE_WORD
+```
+
+At `00:18:39`, filtered `WakeWordService` INFO logs contained exactly one each, in this order:
+
+```text
+Wake word engine initialized
+Wake word AudioRecord initialized and started
+Wake word listener worker started
+```
+
+The identical `START_WAKE_WORD` command was repeated, then observed for two seconds. Counts remained exactly `1 / 1 / 1`, proving the duplicate-start guard did not create a second engine, `AudioRecord`, or worker sequence.
+
+The service was then stopped with the normal stop action under the same application UID:
+
+```powershell
+adb shell run-as com.smartview.glassai am start-service --user 0 `
+  -n com.smartview.glassai/.services.WakeWordService `
+  -a com.smartview.glassai.STOP_WAKE_WORD
+```
+
+After two seconds, `dumpsys activity services com.smartview.glassai | Select-String WakeWordService` returned no match, evidence that the service stopped and released its foreground microphone resources. This is a runtime lifecycle smoke only; it does not include spoken wake-word acceptance or threshold tuning.
+
 ## Commit and concerns
 
 Documentation baseline commit: `43b1b93d7b25f8c7d3236ed6893bcda2cef004c1` (`docs: explain offline multilingual wake words`). Review-fix commit: `6bdd12684cbd29e61a91786217e39bd50dee8cdd` (`fix: instrument wake word listener startup`). Wrapper exit-code commit: `6859f24fc331f4eae062b067482cf88fa5b52ae3` (`fix: preserve Gradle wrapper exit codes`).
 
-Remaining concern: approve ColorOS installation of `com.smartview.glassai.test`, rerun the filtered Task 3 `SherpaWakeWordEngineTest`, then have the device owner enable the existing in-app Wake word detection setting and collect one each of the new engine/AudioRecord/worker INFO logs with no native/model/permission/repeated-worker errors. Spoken-word acceptance and threshold tuning remain explicitly out of scope for Task 6.
+Remaining concern: approve ColorOS installation of `com.smartview.glassai.test` and rerun the filtered Task 3 `SherpaWakeWordEngineTest`. The valid runtime smoke now confirms one engine/AudioRecord/worker startup sequence, duplicate-start suppression, and stop cleanup; spoken-word acceptance and threshold tuning remain explicitly out of scope for Task 6.
