@@ -65,9 +65,9 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- Porcupine Wake Word Detection Service -->
+        <!-- Wake Word Detection Service -->
         <service
-            android:name=".services.PorcupineWakeWordService"
+            android:name=".services.WakeWordService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
 
