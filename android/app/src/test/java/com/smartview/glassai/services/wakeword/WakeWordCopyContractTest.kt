@@ -1,6 +1,7 @@
 package com.smartview.glassai.services.wakeword
 
 import java.io.File
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -12,11 +13,10 @@ class WakeWordCopyContractTest {
         val androidRoot = findAndroidRoot()
         val englishStrings = File(androidRoot, "app/src/main/res/values/strings.xml").readText()
         val chineseStrings = File(androidRoot, "app/src/main/res/values-zh-rCN/strings.xml").readText()
+        val englishEnabledDescription = enabledDescription(englishStrings)
 
         listOf(englishStrings, chineseStrings).forEach { strings ->
-            val enabledDescription = Regex(
-                """<string name="wakeword_enabled_desc">([^<]+)</string>""",
-            ).find(strings)?.groupValues?.get(1).orEmpty()
+            val enabledDescription = enabledDescription(strings)
 
             assertTrue(enabledDescription.contains("Lake"))
             assertTrue(enabledDescription.contains("小乐"))
@@ -24,14 +24,26 @@ class WakeWordCopyContractTest {
             assertFalse(strings.contains("Jarvis"))
         }
 
+        assertEquals(
+            """Say \"Lake\", \"小乐\", or \"alaya\" to trigger Quick Vision""",
+            englishEnabledDescription,
+        )
+
+        val migrationSource = File(
+            androidRoot,
+            "app/src/main/java/com/smartview/glassai/services/wakeword/WakeWordSettingsState.kt",
+        ).readText()
         val productionSources = File(androidRoot, "app/src/main")
             .walkTopDown()
             .filter(File::isFile)
+            .filterNot { it.name == "WakeWordSettingsState.kt" }
             .joinToString(separator = "\n") { it.readText() }
 
         assertFalse(productionSources.contains("PorcupineWakeWordService"))
         assertFalse(productionSources.contains("Picovoice Access Key"))
         assertFalse(productionSources.contains("porcupine_access_key"))
+        assertTrue(migrationSource.contains("porcupine_prefs"))
+        assertTrue(migrationSource.contains("porcupine_access_key"))
     }
 
     private fun findAndroidRoot(): File {
@@ -42,4 +54,8 @@ class WakeWordCopyContractTest {
         }
         return directory
     }
+
+    private fun enabledDescription(strings: String): String = Regex(
+        """<string name="wakeword_enabled_desc">([^<]+)</string>""",
+    ).find(strings)?.groupValues?.get(1).orEmpty()
 }

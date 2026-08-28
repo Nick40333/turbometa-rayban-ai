@@ -1,8 +1,10 @@
 package com.smartview.glassai.ui.screens
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -46,6 +48,12 @@ import com.smartview.glassai.managers.AppLanguage
 import com.smartview.glassai.managers.LiveAIProvider
 import com.smartview.glassai.managers.OpenRouterModel
 import com.smartview.glassai.services.WakeWordService
+import com.smartview.glassai.services.wakeword.WakeWordListeningStatus
+import com.smartview.glassai.services.wakeword.WakeWordSettingsState
+import com.smartview.glassai.services.wakeword.WAKE_WORD_ENABLED_KEY
+import com.smartview.glassai.services.wakeword.WAKE_WORD_PREFS_NAME
+import com.smartview.glassai.services.wakeword.WAKE_WORD_STATUS_KEY
+import com.smartview.glassai.services.wakeword.migrateLegacyWakeWordPreferences
 import com.smartview.glassai.ui.components.*
 import com.smartview.glassai.ui.theme.*
 import com.smartview.glassai.utils.AIModel
@@ -100,22 +108,39 @@ fun SettingsScreen(
     val isLoadingModels by viewModel.isLoadingModels.collectAsState()
     val modelsError by viewModel.modelsError.collectAsState()
 
-    val wakeWordPrefs = remember { context.getSharedPreferences("wake_word_prefs", Context.MODE_PRIVATE) }
-    var isWakeWordEnabled by remember { mutableStateOf(wakeWordPrefs.getBoolean("wake_word_enabled", false)) }
+    val wakeWordPrefs = remember {
+        migrateLegacyWakeWordPreferences(context)
+        context.getSharedPreferences(WAKE_WORD_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    fun readWakeWordSettingsState() = WakeWordSettingsState(
+        desiredEnabled = wakeWordPrefs.getBoolean(WAKE_WORD_ENABLED_KEY, false),
+        actualStatus = WakeWordListeningStatus.fromStored(wakeWordPrefs.getString(WAKE_WORD_STATUS_KEY, null)),
+    )
+    var wakeWordSettingsState by remember { mutableStateOf(readWakeWordSettingsState()) }
     var pendingWakeWordEnable by remember { mutableStateOf(false) }
 
     fun startWakeWordService() {
-        val intent = Intent(context, WakeWordService::class.java).apply {
-            action = WakeWordService.ACTION_START
+        wakeWordPrefs.edit()
+            .putBoolean(WAKE_WORD_ENABLED_KEY, true)
+            .putString(WAKE_WORD_STATUS_KEY, WakeWordListeningStatus.STARTING.name)
+            .apply()
+        wakeWordSettingsState = readWakeWordSettingsState()
+        try {
+            val intent = Intent(context, WakeWordService::class.java).apply {
+                action = WakeWordService.ACTION_START
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        } catch (error: IllegalStateException) {
+            wakeWordPrefs.edit()
+                .putString(WAKE_WORD_STATUS_KEY, WakeWordListeningStatus.STOPPED.name)
+                .apply()
+            wakeWordSettingsState = readWakeWordSettingsState()
+            Toast.makeText(context, context.getString(R.string.wakeword_unavailable_desc), Toast.LENGTH_LONG).show()
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
-        }
-        wakeWordPrefs.edit().putBoolean("wake_word_enabled", true).apply()
-        isWakeWordEnabled = true
-        Toast.makeText(context, context.getString(R.string.wakeword_enabled), Toast.LENGTH_SHORT).show()
     }
 
     // Permission launcher for microphone
@@ -128,6 +153,23 @@ fun SettingsScreen(
             Toast.makeText(context, context.getString(R.string.permission_microphone), Toast.LENGTH_LONG).show()
         }
         pendingWakeWordEnable = false
+    }
+
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(receiverContext: Context?, intent: Intent?) {
+                if (intent?.action == WakeWordService.ACTION_LISTENING_STATUS_CHANGED) {
+                    wakeWordSettingsState = readWakeWordSettingsState()
+                }
+            }
+        }
+        val filter = IntentFilter(WakeWordService.ACTION_LISTENING_STATUS_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            context.registerReceiver(receiver, filter)
+        }
+        onDispose { context.unregisterReceiver(receiver) }
     }
 
     // Function to toggle wake word service
@@ -147,8 +189,11 @@ fun SettingsScreen(
                 action = WakeWordService.ACTION_STOP
             }
             context.startService(intent)
-            wakeWordPrefs.edit().putBoolean("wake_word_enabled", false).apply()
-            isWakeWordEnabled = false
+            wakeWordPrefs.edit()
+                .putBoolean(WAKE_WORD_ENABLED_KEY, false)
+                .putString(WAKE_WORD_STATUS_KEY, WakeWordListeningStatus.STOPPED.name)
+                .apply()
+            wakeWordSettingsState = readWakeWordSettingsState()
             Toast.makeText(context, context.getString(R.string.wakeword_disabled), Toast.LENGTH_SHORT).show()
         }
     }
@@ -314,11 +359,14 @@ fun SettingsScreen(
                 SettingsToggleItem(
                     icon = Icons.Default.RecordVoiceOver,
                     title = stringResource(R.string.wakeword_detection),
-                    subtitle = if (isWakeWordEnabled)
-                        stringResource(R.string.wakeword_enabled_desc)
-                    else
-                        stringResource(R.string.wakeword_disabled_desc),
-                    checked = isWakeWordEnabled,
+                    subtitle = when {
+                        !wakeWordSettingsState.desiredEnabled -> stringResource(R.string.wakeword_disabled_desc)
+                        wakeWordSettingsState.isActivelyListening -> stringResource(R.string.wakeword_enabled_desc)
+                        wakeWordSettingsState.actualStatus == WakeWordListeningStatus.STARTING ->
+                            stringResource(R.string.wakeword_starting_desc)
+                        else -> stringResource(R.string.wakeword_unavailable_desc)
+                    },
+                    checked = wakeWordSettingsState.desiredEnabled,
                     onCheckedChange = { toggleWakeWordService(it) }
                 )
 

@@ -25,6 +25,11 @@ import com.smartview.glassai.services.wakeword.SherpaWakeWordEngine
 import com.smartview.glassai.services.wakeword.WakeWord
 import com.smartview.glassai.services.wakeword.WakeWordEngine
 import com.smartview.glassai.services.wakeword.WakeWordGate
+import com.smartview.glassai.services.wakeword.WakeWordListeningStatus
+import com.smartview.glassai.services.wakeword.WAKE_WORD_ENABLED_KEY
+import com.smartview.glassai.services.wakeword.WAKE_WORD_PREFS_NAME
+import com.smartview.glassai.services.wakeword.WAKE_WORD_STATUS_KEY
+import com.smartview.glassai.services.wakeword.migrateLegacyWakeWordPreferences
 
 internal fun isTerminalQuickVisionStatus(status: String?): Boolean =
     status == "finished" || status == "error"
@@ -78,6 +83,8 @@ class WakeWordService : Service() {
         const val EXTRA_WAKE_WORD = "wake_word"
         const val ACTION_START = "com.smartview.glassai.START_WAKE_WORD"
         const val ACTION_STOP = "com.smartview.glassai.STOP_WAKE_WORD"
+        const val ACTION_LISTENING_STATUS_CHANGED = "com.smartview.glassai.WAKE_WORD_LISTENING_STATUS_CHANGED"
+        const val EXTRA_LISTENING_STATUS = "wake_word_listening_status"
     }
 
     private val gate = WakeWordGate(DEBOUNCE_MS)
@@ -104,12 +111,17 @@ class WakeWordService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        migrateLegacyWakeWordPreferences(this)
         createNotificationChannel()
         registerQuickVisionStatusReceiver()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            publishListeningStatus(
+                status = WakeWordListeningStatus.STOPPED,
+                desiredEnabled = false,
+            )
             stopWakeWordDetection()
             return START_NOT_STICKY
         }
@@ -119,18 +131,25 @@ class WakeWordService : Service() {
 
     override fun onDestroy() {
         stopListeningResources()
+        publishListeningStatus(WakeWordListeningStatus.STOPPED)
         unregisterQuickVisionStatusReceiver()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 
     private fun startWakeWordDetection(): Boolean = synchronized(lifecycleLock) {
-            if (listening) return@synchronized true
+            if (listening) {
+                publishListeningStatus(WakeWordListeningStatus.LISTENING)
+                return@synchronized true
+            }
+
+            publishListeningStatus(WakeWordListeningStatus.STARTING)
 
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
                 PackageManager.PERMISSION_GRANTED
             ) {
                 Log.e(TAG, "Microphone permission not granted")
+                publishListeningStatus(WakeWordListeningStatus.STOPPED)
                 stopSelf()
                 return@synchronized false
             }
@@ -167,6 +186,7 @@ class WakeWordService : Service() {
                     { listenForWakeWords(initializedRecord, initializedEngine) },
                     "WakeWordListener",
                 ).also(Thread::start)
+                publishListeningStatus(WakeWordListeningStatus.LISTENING)
                 true
             } catch (error: Exception) {
                 Log.e(TAG, "Failed to start wake word detection", error)
@@ -178,6 +198,7 @@ class WakeWordService : Service() {
                 record?.runCatching { release() }
                 wakeWordEngine?.runCatching { close() }
                 stopForeground(STOP_FOREGROUND_REMOVE)
+                publishListeningStatus(WakeWordListeningStatus.STOPPED)
                 stopSelf()
                 false
             }
@@ -246,6 +267,7 @@ class WakeWordService : Service() {
 
     private fun stopWakeWordDetection() {
         stopListeningResources()
+        publishListeningStatus(WakeWordListeningStatus.STOPPED)
         unregisterQuickVisionStatusReceiver()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -291,6 +313,23 @@ class WakeWordService : Service() {
         if (!receiverRegistered) return
         unregisterReceiver(quickVisionStatusReceiver)
         receiverRegistered = false
+    }
+
+    private fun publishListeningStatus(
+        status: WakeWordListeningStatus,
+        desiredEnabled: Boolean? = null,
+    ) {
+        val preferences = getSharedPreferences(WAKE_WORD_PREFS_NAME, MODE_PRIVATE)
+        preferences.edit().apply {
+            putString(WAKE_WORD_STATUS_KEY, status.name)
+            desiredEnabled?.let { putBoolean(WAKE_WORD_ENABLED_KEY, it) }
+        }.apply()
+
+        sendBroadcast(
+            Intent(ACTION_LISTENING_STATUS_CHANGED)
+                .putExtra(EXTRA_LISTENING_STATUS, status.name)
+                .setPackage(packageName),
+        )
     }
 
     private fun createNotificationChannel() {
