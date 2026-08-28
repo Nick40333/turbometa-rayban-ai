@@ -4,6 +4,27 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val requiredWakeWordAssets = listOf(
+    "encoder.int8.onnx",
+    "decoder.onnx",
+    "joiner.int8.onnx",
+    "tokens.txt",
+    "keywords.txt",
+)
+
+tasks.register("verifyWakeWordAssets") {
+    doLast {
+        val dir = file("src/main/assets/kws-zh-en")
+        val missing = requiredWakeWordAssets.filterNot { dir.resolve(it).isFile }
+        check(missing.isEmpty()) { "Missing wake-word assets: ${missing.joinToString()}" }
+        val keywords = dir.resolve("keywords.txt").readLines().filter { it.isNotBlank() }
+        check(keywords.map { it.substringAfter('@') }.toSet() == setOf("LAKE", "XIAO_LE", "ALAYA")) {
+            "keywords.txt must contain exactly LAKE, XIAO_LE, and ALAYA"
+        }
+    }
+}
+tasks.named("preBuild").configure { dependsOn("verifyWakeWordAssets") }
+
 android {
     namespace = "com.smartview.glassai"
     compileSdk = 35
@@ -128,6 +149,9 @@ dependencies {
 
     // Picovoice Wake Word Detection
     implementation(libs.picovoice.porcupine)
+
+    // Offline sherpa-onnx wake word runtime
+    implementation(files("libs/sherpa-onnx-1.13.6.aar"))
 
     // RTMP Streaming (RootEncoder old version without Compose dependencies)
     implementation(libs.rtmp.client)
