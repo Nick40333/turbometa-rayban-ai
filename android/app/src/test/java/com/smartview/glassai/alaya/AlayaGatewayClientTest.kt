@@ -25,6 +25,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -71,6 +72,66 @@ class AlayaGatewayClientTest {
 
         assertTrue(error is MissingCapability)
         assertEquals(AlayaConnectionState.FAILED, client.state.value)
+    }
+
+    @Test fun `rejected hello releases failed socket exactly once before reconnect and close`() = runBlocking {
+        val rejectedSocketTerminated = CompletableDeferred<Unit>()
+        val rejectedSocketTerminations = AtomicInteger()
+        server.enqueue(webSocket(onTerminated = {
+            rejectedSocketTerminations.incrementAndGet()
+            rejectedSocketTerminated.complete(Unit)
+        }) { ws, frame ->
+            if (frame["method"]?.asString == "connect") {
+                ws.send(
+                    """{"type":"res","id":${frame["id"].asLong},"ok":false,"error":{"message":"denied"}}""",
+                )
+            }
+        })
+        server.enqueue(webSocket { ws, frame ->
+            if (frame["method"]?.asString == "connect") {
+                hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+            }
+        })
+
+        val error = runCatching { client.connect(credentials(), "local-1") }.exceptionOrNull()
+
+        assertTrue(error is GatewayProtocolError)
+        withTimeout(2_000) { rejectedSocketTerminated.await() }
+        client.reconnect()
+        assertEquals(AlayaConnectionState.READY, client.state.value)
+        client.close()
+        assertEquals(AlayaConnectionState.DISCONNECTED, client.state.value)
+        assertEquals(1, rejectedSocketTerminations.get())
+    }
+
+    @Test fun `malformed hello releases failed socket exactly once before reconnect and close`() = runBlocking {
+        val malformedSocketTerminated = CompletableDeferred<Unit>()
+        val malformedSocketTerminations = AtomicInteger()
+        server.enqueue(webSocket(onTerminated = {
+            malformedSocketTerminations.incrementAndGet()
+            malformedSocketTerminated.complete(Unit)
+        }) { ws, frame ->
+            if (frame["method"]?.asString == "connect") {
+                ws.send(
+                    """{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{"status":"not-hello"}}""",
+                )
+            }
+        })
+        server.enqueue(webSocket { ws, frame ->
+            if (frame["method"]?.asString == "connect") {
+                hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+            }
+        })
+
+        val error = runCatching { client.connect(credentials(), "local-1") }.exceptionOrNull()
+
+        assertTrue(error is GatewayProtocolError)
+        withTimeout(2_000) { malformedSocketTerminated.await() }
+        client.reconnect()
+        assertEquals(AlayaConnectionState.READY, client.state.value)
+        client.close()
+        assertEquals(AlayaConnectionState.DISCONNECTED, client.state.value)
+        assertEquals(1, malformedSocketTerminations.get())
     }
 
     @Test fun `concurrent responses are correlated by id even in reverse order`() = runBlocking {
@@ -392,12 +453,54 @@ class AlayaGatewayClientTest {
         collector.cancel()
     }
 
+    @Test fun `reconnect returns with READY visible while prior state collector remains blocked`() = runBlocking {
+        val firstServerSocket = AtomicReference<WebSocket>()
+        val failedCollectorEntered = CountDownLatch(1)
+        val releaseFailedCollector = CountDownLatch(1)
+        server.enqueue(webSocket { ws, frame ->
+            firstServerSocket.compareAndSet(null, ws)
+            if (frame["method"]?.asString == "connect") {
+                hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+            }
+        })
+        server.enqueue(webSocket { ws, frame ->
+            if (frame["method"]?.asString == "connect") {
+                hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+            }
+        })
+        client.connect(credentials(), "local-1")
+        val collector = launch(
+            context = Dispatchers.Unconfined,
+            start = CoroutineStart.UNDISPATCHED,
+        ) {
+            client.state.collect { state ->
+                if (state == AlayaConnectionState.FAILED) {
+                    failedCollectorEntered.countDown()
+                    releaseFailedCollector.await(5, TimeUnit.SECONDS)
+                }
+            }
+        }
+
+        try {
+            checkNotNull(firstServerSocket.get()).close(1011, "hold failed publication")
+            assertTrue(failedCollectorEntered.await(2, TimeUnit.SECONDS))
+
+            withTimeout(2_000) { async(Dispatchers.IO) { client.reconnect() }.await() }
+
+            assertEquals(AlayaConnectionState.READY, client.state.value)
+        } finally {
+            releaseFailedCollector.countDown()
+            collector.cancel()
+        }
+    }
+
     private fun credentials() = AlayaCredentials(
         "device-token", "instance", "phone", 1, server.url("/"),
     )
 
     private fun webSocket(
         replyToPeerClose: Boolean = true,
+        onTerminated: (() -> Unit)? = null,
         onFrame: (WebSocket, com.google.gson.JsonObject) -> Unit,
     ): MockResponse =
         MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
@@ -411,6 +514,14 @@ class AlayaGatewayClientTest {
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
                 if (replyToPeerClose) ws.close(code, null)
+            }
+
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                onTerminated?.invoke()
+            }
+
+            override fun onFailure(ws: WebSocket, error: Throwable, response: Response?) {
+                onTerminated?.invoke()
             }
         })
 

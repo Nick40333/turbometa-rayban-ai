@@ -12,11 +12,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -28,8 +28,6 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 enum class AlayaConnectionState { DISCONNECTED, CONNECTING, AUTHENTICATING, READY, FAILED }
@@ -63,15 +61,13 @@ class AlayaGatewayClient(
     private val ids = AtomicLong(0)
     private val generations = AtomicLong(0)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonElement>>()
-    private val _state = MutableStateFlow(AlayaConnectionState.DISCONNECTED)
+    private val publishedState = MutableStateFlow(StateCommit(0, AlayaConnectionState.DISCONNECTED))
     private val _chatEvents = MutableSharedFlow<AlayaChatEvent>()
     private val connectionMutex = Mutex()
     private val connectionStateLock = Any()
-    private val stateCommits = ConcurrentLinkedQueue<StateCommit>()
-    private val publishingState = AtomicBoolean(false)
     private val eventScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    val state: StateFlow<AlayaConnectionState> = _state.asStateFlow()
+    val state: StateFlow<AlayaConnectionState> = ConnectionStateFlow(publishedState)
 
     @Volatile private var socket: WebSocket? = null
     @Volatile private var activeGeneration: Long = 0
@@ -80,7 +76,6 @@ class AlayaGatewayClient(
     @Volatile private var localDeviceId: String? = null
     @Volatile private var eventInbox: Channel<QueuedChatEvent>? = null
     @Volatile private var eventPump: Job? = null
-    @Volatile private var publishedStateRevision: Long = 0
     private var connectionState = AlayaConnectionState.DISCONNECTED
     private var stateRevision: Long = 0
 
@@ -337,6 +332,7 @@ class AlayaGatewayClient(
             )
         }
         publishState(detached.stateCommit)
+        detached.socket?.cancel()
         notifyFailure(detached, error)
     }
 
@@ -415,19 +411,10 @@ class AlayaGatewayClient(
 
     private fun publishState(commit: StateCommit?) {
         if (commit == null) return
-        stateCommits.add(commit)
-        if (!publishingState.compareAndSet(false, true)) return
         while (true) {
-            var next = stateCommits.poll()
-            while (next != null) {
-                if (next.revision > publishedStateRevision) {
-                    publishedStateRevision = next.revision
-                    _state.value = next.state
-                }
-                next = stateCommits.poll()
-            }
-            publishingState.set(false)
-            if (stateCommits.isEmpty() || !publishingState.compareAndSet(false, true)) return
+            val current = publishedState.value
+            if (current.revision >= commit.revision) return
+            if (publishedState.compareAndSet(current, commit)) return
         }
     }
 
@@ -459,4 +446,17 @@ class AlayaGatewayClient(
         val revision: Long,
         val state: AlayaConnectionState,
     )
+
+    private class ConnectionStateFlow(
+        private val commits: StateFlow<StateCommit>,
+    ) : StateFlow<AlayaConnectionState> {
+        override val value: AlayaConnectionState
+            get() = commits.value.state
+
+        override val replayCache: List<AlayaConnectionState>
+            get() = listOf(value)
+
+        override suspend fun collect(collector: FlowCollector<AlayaConnectionState>): Nothing =
+            commits.collect { collector.emit(it.state) }
+    }
 }
