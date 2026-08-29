@@ -79,7 +79,9 @@ class EncryptedAlayaConnectionStore(
             .putString(KEY_DEVICE_NAME, credentials.deviceName)
             .putLong(KEY_CREATED_AT, credentials.createdAt)
             .putString(KEY_GATEWAY_BASE, credentials.gatewayHttpBase.toString())
-            .apply()
+            // Pairing credentials must survive an immediate process stop. Using apply() here
+            // can leave only the encrypted keysets on disk while losing the actual binding.
+            .commit()
     }
 
     override fun clear() {
@@ -89,7 +91,7 @@ class EncryptedAlayaConnectionStore(
             .remove(KEY_DEVICE_NAME)
             .remove(KEY_CREATED_AT)
             .remove(KEY_GATEWAY_BASE)
-            .apply()
+            .commit()
     }
 
     override fun mode(): AlayaVisionMode = preferences.getString(KEY_MODE, null)
