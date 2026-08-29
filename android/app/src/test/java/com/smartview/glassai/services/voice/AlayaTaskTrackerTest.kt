@@ -234,6 +234,28 @@ class AlayaTaskTrackerTest {
     }
 
     @Test
+    fun `late cancellation from older retry cannot clear a newer retry for the same event`() = runBlocking {
+        val store = SameReferenceTrackingQueueStore(event("e1"))
+        val sender = FailTwiceTrackingConversation()
+        val scheduler = AbaRetryScheduler()
+        val tracker = AlayaTaskTracker(sender, store, scheduler)
+
+        tracker.replayPending()
+        scheduler.runFirstOperation()
+        assertEquals(2, scheduler.scheduledCount)
+        scheduler.cancelFirstLate()
+
+        tracker.replayPending()
+
+        assertEquals(listOf("e1", "e1"), sender.sentEventIds)
+
+        scheduler.runSecondOperation()
+
+        assertEquals(listOf("e1", "e1", "e1"), sender.sentEventIds)
+        assertTrue(store.pending().isEmpty())
+    }
+
+    @Test
     fun `prompt asks for idempotent task center update without raw media`() {
         val prompt = AlayaTaskPrompt.render(
             event("e1", "data:image/png;base64,RAW_MEDIA_MUST_NOT_APPEAR"),
@@ -349,6 +371,17 @@ private class FailOnceTrackingConversation : AlayaConversation {
     }
 }
 
+private class FailTwiceTrackingConversation : AlayaConversation {
+    val sentEventIds = mutableListOf<String>()
+
+    override fun send(conversationId: String, text: String): Flow<AlayaConversationEvent> = emptyFlow()
+
+    override suspend fun sendTrackingPrompt(eventId: String, prompt: String) {
+        sentEventIds += eventId
+        if (sentEventIds.size <= 2) error("offline")
+    }
+}
+
 private class RecordingRetryScheduler : AlayaTrackingRetryScheduler {
     val delaysMs = mutableListOf<Long>()
     private val scheduled = ArrayDeque<ScheduledRetry>()
@@ -401,6 +434,69 @@ private class CancelableRetryScheduler : AlayaTrackingRetryScheduler {
         val operation: suspend () -> Unit,
         val onCancelled: () -> Unit,
     )
+}
+
+private class AbaRetryScheduler : AlayaTrackingRetryScheduler {
+    private val scheduled = mutableListOf<ScheduledRetry>()
+    val scheduledCount: Int get() = scheduled.size
+
+    override fun schedule(
+        delayMs: Long,
+        operation: suspend () -> Unit,
+        onCancelled: () -> Unit,
+    ): Job {
+        scheduled += ScheduledRetry(operation, onCancelled)
+        return Job()
+    }
+
+    suspend fun runFirstOperation() {
+        scheduled[0].operation()
+    }
+
+    fun cancelFirstLate() {
+        scheduled[0].onCancelled()
+    }
+
+    suspend fun runSecondOperation() {
+        scheduled[1].operation()
+    }
+
+    private data class ScheduledRetry(
+        val operation: suspend () -> Unit,
+        val onCancelled: () -> Unit,
+    )
+}
+
+private class SameReferenceTrackingQueueStore(
+    event: AlayaTrackingEvent,
+) : AlayaTrackingQueueStore {
+    private var events = listOf(event)
+
+    override suspend fun enqueue(event: AlayaTrackingEvent): Boolean = false
+
+    override suspend fun pending(): List<AlayaTrackingEvent> = events
+
+    override suspend fun peek(): AlayaTrackingEvent? = events.firstOrNull()
+
+    override suspend fun acknowledgeHead(eventId: String): Boolean =
+        events.firstOrNull()?.takeIf { it.eventId == eventId }?.let {
+            events = events.drop(1)
+            true
+        } ?: false
+
+    override suspend fun recordHeadFailure(
+        eventId: String,
+        maxScheduledRetries: Int,
+    ): AlayaTrackingFailureOutcome {
+        val head = events.firstOrNull()?.takeIf { it.eventId == eventId }
+            ?: return AlayaTrackingFailureOutcome.NotHead
+        if (head.attempts >= maxScheduledRetries) {
+            events = events.drop(1)
+            return AlayaTrackingFailureOutcome.Exhausted
+        }
+        events = listOf(head.copy(attempts = head.attempts + 1))
+        return AlayaTrackingFailureOutcome.RetryScheduled(events.first().attempts)
+    }
 }
 
 private class QueuedCoroutineDispatcher : CoroutineDispatcher() {

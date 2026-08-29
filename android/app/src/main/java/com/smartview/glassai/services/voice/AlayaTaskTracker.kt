@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 fun interface AlayaTrackingRetryScheduler {
@@ -52,7 +53,8 @@ class AlayaTaskTracker(
     ),
 ) {
     private val replayMutex = Mutex()
-    private val scheduledRetryEventId = AtomicReference<String?>(null)
+    private val scheduledRetryMarker = AtomicReference<ScheduledRetryMarker?>(null)
+    private val nextRetryGeneration = AtomicLong()
 
     suspend fun track(event: AlayaTrackingEvent) {
         replayMutex.withLock {
@@ -69,11 +71,8 @@ class AlayaTaskTracker(
 
     private suspend fun replayLocked() {
         while (true) {
-            val event = queue.peek() ?: run {
-                scheduledRetryEventId.set(null)
-                return
-            }
-            if (scheduledRetryEventId.get() == event.eventId) return
+            val event = queue.peek() ?: return
+            if (scheduledRetryMarker.get()?.eventId == event.eventId) return
 
             try {
                 conversation.sendTrackingPrompt(event.eventId, AlayaTaskPrompt.render(event))
@@ -85,7 +84,6 @@ class AlayaTaskTracker(
                         return
                     }
                     AlayaTrackingFailureOutcome.Exhausted -> {
-                        scheduledRetryEventId.compareAndSet(event.eventId, null)
                         continue
                     }
                     AlayaTrackingFailureOutcome.NotHead -> return
@@ -96,31 +94,39 @@ class AlayaTaskTracker(
         }
     }
 
-    private suspend fun retryScheduledEvent(eventId: String) {
+    private suspend fun retryScheduledEvent(marker: ScheduledRetryMarker) {
         replayMutex.withLock {
-            if (scheduledRetryEventId.get() != eventId) return
-            scheduledRetryEventId.compareAndSet(eventId, null)
+            if (!scheduledRetryMarker.compareAndSet(marker, null)) return
             replayLocked()
         }
     }
 
-    private fun retryScheduledEventCancelled(eventId: String) {
-        scheduledRetryEventId.compareAndSet(eventId, null)
+    private fun retryScheduledEventCancelled(marker: ScheduledRetryMarker) {
+        scheduledRetryMarker.compareAndSet(marker, null)
     }
 
     private suspend fun scheduleRetry(eventId: String, attempts: Int) {
-        scheduledRetryEventId.set(eventId)
+        val marker = ScheduledRetryMarker(
+            eventId = eventId,
+            generation = nextRetryGeneration.incrementAndGet(),
+        )
+        scheduledRetryMarker.set(marker)
         try {
             retryScheduler.schedule(
                 delayMs = RETRY_DELAYS_MS[attempts - 1],
-                operation = { retryScheduledEvent(eventId) },
-                onCancelled = { retryScheduledEventCancelled(eventId) },
+                operation = { retryScheduledEvent(marker) },
+                onCancelled = { retryScheduledEventCancelled(marker) },
             )
         } catch (error: Throwable) {
-            scheduledRetryEventId.compareAndSet(eventId, null)
+            scheduledRetryMarker.compareAndSet(marker, null)
             if (error is CancellationException) throw error
         }
     }
+
+    private data class ScheduledRetryMarker(
+        val eventId: String,
+        val generation: Long,
+    )
 
     private companion object {
         const val MAX_RETRY_ATTEMPTS = 5
