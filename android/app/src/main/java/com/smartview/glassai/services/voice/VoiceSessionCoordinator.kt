@@ -12,7 +12,6 @@ class VoiceSessionCoordinator {
     private var pendingAlayaText: String? = null
     private var alayaRequestInFlight = false
     private var pendingShortcut: VoiceActionId? = null
-    private var alayaRetryCount = 0
 
     fun onEvent(event: VoiceSessionEvent): List<VoiceSessionEffect> = when (event) {
         is VoiceSessionEvent.WakeAccepted -> acceptWake(event)
@@ -26,6 +25,8 @@ class VoiceSessionCoordinator {
         VoiceSessionEvent.UnlockRequired -> unlockRequired()
         VoiceSessionEvent.UnlockGranted -> unlockGranted()
         VoiceSessionEvent.ActionCompleted -> actionCompleted()
+        VoiceSessionEvent.ActionDeferred -> actionDeferred()
+        VoiceSessionEvent.AsrUnavailable -> asrUnavailable()
         VoiceSessionEvent.CleanupCompleted -> cleanupCompleted()
     }
 
@@ -63,9 +64,9 @@ class VoiceSessionCoordinator {
         }
 
         state == VoiceSessionState.CONNECTING_ALAYA && pendingAlayaText != null && !alayaRequestInFlight ->
-            retryOrEndAlaya()
+            endAlayaUnavailable()
 
-        state == VoiceSessionState.ALAYA_DIALOG_RESPONDING && alayaRequestInFlight -> retryOrEndAlaya()
+        state == VoiceSessionState.ALAYA_DIALOG_RESPONDING && alayaRequestInFlight -> endAlayaUnavailable()
 
         else -> emptyList()
     }
@@ -76,7 +77,7 @@ class VoiceSessionCoordinator {
         if (state !in commandListeningStates || event.text.isBlank()) return emptyList()
         val activeSessionId = sessionId ?: return emptyList()
 
-        if (event.text.trim() in exitPhrases) return endSession()
+        if (normalizeVoicePhrase(event.text) in exitPhrases) return endSession()
 
         return if (event.action == null) {
             pendingAlayaText = event.text
@@ -105,7 +106,6 @@ class VoiceSessionCoordinator {
 
         pendingAlayaText = null
         alayaRequestInFlight = false
-        alayaRetryCount = 0
         state = VoiceSessionState.ALAYA_DIALOG_SPEAKING
         return listOf(
             VoiceSessionEffect.Speak(event.text),
@@ -116,24 +116,16 @@ class VoiceSessionCoordinator {
 
     private fun alayaReplyFailed(): List<VoiceSessionEffect> {
         if (state != VoiceSessionState.ALAYA_DIALOG_RESPONDING || !alayaRequestInFlight) return emptyList()
-        return retryOrEndAlaya()
+        return endAlayaUnavailable()
     }
 
-    private fun retryOrEndAlaya(): List<VoiceSessionEffect> {
-        val activeSessionId = sessionId ?: return emptyList()
-        return if (alayaRetryCount == 0 && pendingAlayaText != null) {
-            alayaRetryCount = 1
-            alayaRequestInFlight = false
-            state = VoiceSessionState.CONNECTING_ALAYA
-            listOf(VoiceSessionEffect.ConnectToAlaya(activeSessionId))
-        } else {
-            state = VoiceSessionState.ENDING
-            listOf(
-                VoiceSessionEffect.CancelTimeout,
-                VoiceSessionEffect.Speak(ALAYA_UNAVAILABLE_MESSAGE),
-                VoiceSessionEffect.EndSession,
-            )
-        }
+    private fun endAlayaUnavailable(): List<VoiceSessionEffect> {
+        state = VoiceSessionState.ENDING
+        return listOf(
+            VoiceSessionEffect.CancelTimeout,
+            VoiceSessionEffect.Speak(ALAYA_UNAVAILABLE_MESSAGE),
+            VoiceSessionEffect.EndSession,
+        )
     }
 
     private fun ttsCompleted(): List<VoiceSessionEffect> {
@@ -154,7 +146,7 @@ class VoiceSessionCoordinator {
     private fun unlockRequired(): List<VoiceSessionEffect> {
         if (state != VoiceSessionState.EXECUTING_SHORTCUT || pendingShortcut == null) return emptyList()
         state = VoiceSessionState.WAITING_FOR_UNLOCK
-        return listOf(VoiceSessionEffect.Speak(UNLOCK_REQUIRED_MESSAGE))
+        return listOf(VoiceSessionEffect.CancelTimeout, VoiceSessionEffect.Speak(UNLOCK_REQUIRED_MESSAGE))
     }
 
     private fun unlockGranted(): List<VoiceSessionEffect> {
@@ -166,8 +158,25 @@ class VoiceSessionCoordinator {
     }
 
     private fun actionCompleted(): List<VoiceSessionEffect> {
+        if (state !in setOf(VoiceSessionState.EXECUTING_SHORTCUT, VoiceSessionState.WAITING_FOR_UNLOCK)) {
+            return emptyList()
+        }
+        return endSession()
+    }
+
+    private fun actionDeferred(): List<VoiceSessionEffect> {
         if (state != VoiceSessionState.EXECUTING_SHORTCUT) return emptyList()
         return endSession()
+    }
+
+    private fun asrUnavailable(): List<VoiceSessionEffect> {
+        if (state == VoiceSessionState.IDLE || state == VoiceSessionState.ENDING) return emptyList()
+        state = VoiceSessionState.ENDING
+        return listOf(
+            VoiceSessionEffect.CancelTimeout,
+            VoiceSessionEffect.Speak(ASR_UNAVAILABLE_MESSAGE),
+            VoiceSessionEffect.EndSession,
+        )
     }
 
     private fun endSession(): List<VoiceSessionEffect> {
@@ -182,7 +191,6 @@ class VoiceSessionCoordinator {
         pendingAlayaText = null
         alayaRequestInFlight = false
         pendingShortcut = null
-        alayaRetryCount = 0
         return emptyList()
     }
 
@@ -190,6 +198,7 @@ class VoiceSessionCoordinator {
         const val SESSION_TIMEOUT_MS = 30_000L
         const val ALAYA_UNAVAILABLE_MESSAGE = "Alaya 暂时无法连接"
         const val UNLOCK_REQUIRED_MESSAGE = "请先解锁手机"
+        const val ASR_UNAVAILABLE_MESSAGE = "语音识别暂不可用"
         val exitPhrases = setOf("退出", "结束")
         val commandListeningStates = setOf(
             VoiceSessionState.CONNECTING_ALAYA,
@@ -223,6 +232,8 @@ sealed interface VoiceSessionEvent {
     data object UnlockRequired : VoiceSessionEvent
     data object UnlockGranted : VoiceSessionEvent
     data object ActionCompleted : VoiceSessionEvent
+    data object ActionDeferred : VoiceSessionEvent
+    data object AsrUnavailable : VoiceSessionEvent
     data object CleanupCompleted : VoiceSessionEvent
 }
 

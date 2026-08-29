@@ -20,9 +20,9 @@ Ray-Ban Meta 智能眼镜 AI 助手 Android 版本。
 
 ### Quick Vision | 快速识图
 - Take photos with glasses and get AI analysis
-- Wake word detection: Say "小乐" to trigger Quick Vision
+- Voice routing: **小乐 wakes the voice assistant**; ask it to analyze what you see to route into Quick Vision
 - 用眼镜拍照并获取 AI 分析
-- 唤醒词检测：说“小乐”触发快速识图
+- 语音路由：**小乐会唤醒语音助手**；再说“看看这是什么”等指令即可进入快速识图
 
 ### Multi-Provider Support | 多提供商支持
 - **Vision API**: Alibaba Dashscope / OpenRouter (Gemini, Claude, etc.)
@@ -48,22 +48,22 @@ Ray-Ban Meta 智能眼镜 AI 助手 Android 版本。
 
 ### Offline Wake Word Detection | 离线唤醒词检测
 
-Quick Vision includes the **小乐** wake word in the APK. Recognition runs entirely on the phone with the bundled bilingual model: it does not need an account, access key, custom model file, or network connection.
+The Android voice assistant includes the **小乐** wake word in the APK. Recognition runs entirely on the phone with the bundled bilingual model: it does not need an account, access key, custom model file, or network connection.
 
-快速识图 APK 内置 **小乐** 唤醒词。识别使用随应用发布的中英双语模型，完全在手机本地运行；不需要账号、Access Key、自定义模型文件或网络连接。
+Android 语音助手内置 **小乐** 唤醒词。识别使用随应用发布的中英双语模型，完全在手机本地运行；不需要账号、Access Key、自定义模型文件或网络连接。
 
 #### Enable and use | 启用与使用
 
 1. In **Settings → Quick Vision**, turn on **Wake word detection**. / 在**设置 → 快速识图**中打开**唤醒词检测**。
 2. Grant the microphone permission when Android asks. The service cannot listen without it. / Android 请求时授予麦克风权限；没有该权限服务无法监听。
-3. Keep the foreground notification visible while listening. Say **小乐** to start Quick Vision. / 监听期间请保留前台服务通知；说出 **小乐** 即可启动快速识图。
+3. Keep the foreground notification visible while listening. Say **小乐** to start the voice assistant, then speak a command such as “看看这是什么”. / 监听期间请保留前台服务通知；说出 **小乐** 唤醒语音助手，再说“看看这是什么”等指令。
 4. Turn the switch off, or use the notification action, to stop microphone listening. / 关闭开关或使用通知操作即可停止麦克风监听。
 
 #### Background, privacy, and power | 后台、隐私与功耗
 
 - Listening uses the **phone microphone**, not the glasses microphone. It remains a foreground microphone service while the app is foregrounded, backgrounded, or the screen is locked, as long as Android permits it. / 监听使用**手机麦克风**，不是眼镜麦克风。在 Android 允许时，即使应用在后台或屏幕锁定，前台麦克风服务也会保持运行。
 - Android displays a persistent foreground notification while the microphone is active. This is intentional and makes ongoing microphone use visible. / 麦克风启用时 Android 会持续显示前台服务通知；这是为了明确提示持续的麦克风使用。
-- Offline recognition means audio is processed locally by the wake-word model. Triggering Quick Vision can still use the vision provider configured in the app and may therefore send the captured image according to that provider's settings. / 离线识别意味着唤醒词音频仅由本地模型处理；触发快速识图后，仍会按应用中配置的视觉服务商设置处理或发送拍摄的图像。
+- Offline recognition means audio is processed locally by the wake-word model. When a spoken command is routed to Quick Vision, the configured vision provider may process or receive the captured image according to its settings. / 离线识别意味着唤醒词音频仅由本地模型处理；语音指令被路由到快速识图后，仍会按应用中配置的视觉服务商设置处理或发送拍摄的图像。
 - Continuous microphone use consumes battery. On ColorOS/OPPO devices, allow the app to run in the background and exclude it from battery optimization if the system stops listening; firmware policy can still limit background operation. / 持续使用麦克风会消耗电量。ColorOS/OPPO 设备如停止监听，请允许应用后台运行并将其排除在电池优化之外；系统固件策略仍可能限制后台运行。
 
 ### Google Gemini Live | Google Gemini Live
@@ -113,8 +113,8 @@ Quick Vision includes the **小乐** wake word in the APK. Recognition runs enti
 #### New Features | 新功能
 
 - **Wake Word Detection | 唤醒词检测**
-  - Initial wake-word detection support for Quick Vision
-  - 初步支持通过唤醒词启动快速识图
+  - Offline wake-word entry for the voice assistant and command router
+  - 支持通过离线唤醒词进入语音助手与指令路由
 
 - **Vision Model Selection | 视觉模型选择**
   - Choose from multiple vision models

@@ -14,6 +14,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -80,10 +81,11 @@ class ManagedVoiceSessionTts(
 interface VoiceSessionTracker {
     suspend fun track(event: AlayaTrackingEvent)
     suspend fun replayPending()
+    suspend fun replayPendingImmediately() = replayPending()
 }
 
 fun interface VoiceSessionActionDispatcher {
-    fun dispatch(action: VoiceActionId, sessionId: String): DispatchResult
+    fun dispatch(action: VoiceActionId, sessionId: String): VoiceActionDispatchReceipt
 }
 
 fun interface VoiceSessionGate {
@@ -138,6 +140,8 @@ class VoiceSessionRuntime(
     private val capture: VoiceSessionCapture,
     private val tts: VoiceSessionTts,
     private val gate: VoiceSessionGate,
+    private val actionOutcomes: VoiceActionOutcomeBus = NoopVoiceActionOutcomeBus,
+    private val display: VoiceSessionDisplay = NoopVoiceSessionDisplay,
     workDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val eventId: VoiceTrackingEventIdFactory = RandomVoiceTrackingEventIdFactory,
     private val nowEpochMs: () -> Long = System::currentTimeMillis,
@@ -149,6 +153,7 @@ class VoiceSessionRuntime(
     private val started = AtomicBoolean()
     private val closed = AtomicBoolean()
     private val registry = AtomicReference(VoiceShortcutRegistry(emptyList()))
+    private val outcomeTrackingChannel = Channel<VoiceActionOutcome>(Channel.UNLIMITED)
 
     private var timeoutJob: Job? = null
     private var connectJob: Job? = null
@@ -158,6 +163,7 @@ class VoiceSessionRuntime(
     private var lastGatewayState: AlayaConnectionState? = null
     private var ttsInFlight = false
     private var terminalSpeechEndsSession = false
+    private var activeActionCommandId: String? = null
 
     val state: VoiceSessionState
         get() = coordinator.state
@@ -167,6 +173,18 @@ class VoiceSessionRuntime(
         scope.launch {
             shortcutStore.observe().collect { shortcuts ->
                 registry.set(VoiceShortcutRegistry(shortcuts))
+            }
+        }
+        scope.launch {
+            actionOutcomes.outcomes.collect(::handleActionOutcome)
+        }
+        scope.launch {
+            for (outcome in outcomeTrackingChannel) {
+                try {
+                    tracker.track(outcome.toTrackingEvent())
+                } catch (error: Throwable) {
+                    if (error is CancellationException) throw error
+                }
             }
         }
     }
@@ -202,9 +220,31 @@ class VoiceSessionRuntime(
             if (closed.get() || coordinator.state == VoiceSessionState.IDLE) return
             if (noSpeechRetries == 0) {
                 noSpeechRetries = 1
-                capture.resumeCommandCapture()
+                speakNoSpeechRetryLocked()
             } else {
                 applyEventLocked(VoiceSessionEvent.TimeoutElapsed)
+            }
+        }
+    }
+
+    suspend fun onAsrUnavailable() {
+        effectMutex.withLock {
+            if (closed.get() || coordinator.state == VoiceSessionState.IDLE) return
+            applyEventLocked(VoiceSessionEvent.AsrUnavailable)
+        }
+    }
+
+    /** Ends any voice/TTS exchange before another feature is allowed to open AudioRecord. */
+    suspend fun releaseAudioForLiveAi() {
+        effectMutex.withLock {
+            if (closed.get()) return
+            when (coordinator.state) {
+                VoiceSessionState.IDLE -> {
+                    runCatching { tts.cancelCurrent() }
+                    restoreWakeAudioLocked()
+                }
+                VoiceSessionState.ENDING -> endSessionLocked()
+                else -> applyEventLocked(VoiceSessionEvent.TimeoutElapsed)
             }
         }
     }
@@ -238,9 +278,11 @@ class VoiceSessionRuntime(
             conversationJob = null
             ttsInFlight = false
             terminalSpeechEndsSession = false
+            activeActionCommandId = null
         }
         runCatching { supervisorJob.cancelAndJoin() }
         runCatching { tts.close() }
+        runCatching { display.clear() }
         effectMutex.withLock { restoreWakeAudioLocked() }
         runCatching { gateway.close() }
         runCatching { capture.close() }
@@ -286,45 +328,53 @@ class VoiceSessionRuntime(
             try {
                 conversation.send(effect.sessionId, effect.text).collect { event ->
                     when (event) {
-                        is AlayaConversationEvent.Delta -> streamedText.append(event.text)
+                        is AlayaConversationEvent.Delta -> {
+                            streamedText.append(event.text)
+                            display.onDelta(event.text)
+                        }
                         is AlayaConversationEvent.Completed -> {
                             val reply = event.fullText.ifBlank { streamedText.toString() }
+                            display.onCompleted(reply)
                             dispatchEvent(VoiceSessionEvent.AlayaReplyCompleted(reply))
                         }
                         is AlayaConversationEvent.Failed -> {
+                            display.clear()
                             dispatchEvent(VoiceSessionEvent.AlayaReplyFailed)
                         }
                     }
                 }
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
+                display.clear()
                 dispatchEvent(VoiceSessionEvent.AlayaReplyFailed)
             }
         }
     }
 
-    private fun executeShortcut(effect: VoiceSessionEffect.ExecuteShortcut) {
-        val result = try {
+    private suspend fun executeShortcut(effect: VoiceSessionEffect.ExecuteShortcut) {
+        val receipt = try {
             dispatcher.dispatch(effect.action, effect.sessionId)
         } catch (error: RuntimeException) {
             null
         }
-        val events = trackingEventsFor(effect, result)
-        scope.launch {
-            events.forEach { trackingEvent ->
-                try {
-                    tracker.track(trackingEvent)
-                } catch (error: Throwable) {
-                    if (error is CancellationException) throw error
-                }
-            }
+        if (receipt == null) {
+            applyEventLocked(VoiceSessionEvent.ActionDeferred)
+            return
         }
-        val terminal = if (result == DispatchResult.ActivityLaunchRequested) {
-            VoiceSessionEvent.ActionCompleted
-        } else {
-            VoiceSessionEvent.TimeoutElapsed
+        activeActionCommandId = receipt.commandId
+        receipt.initialOutcomes.forEach(actionOutcomes::publish)
+        when (receipt.result) {
+            DispatchResult.PendingUnlock -> applyEventLocked(VoiceSessionEvent.UnlockRequired)
+            DispatchResult.ActivityLaunchRequested -> Unit
+            DispatchResult.NotificationFallbackPublished,
+            DispatchResult.NotificationPermissionDenied,
+            DispatchResult.DeliveryPending,
+            DispatchResult.NotificationFallbackFailed,
+            DispatchResult.Expired,
+            DispatchResult.NoPending,
+            DispatchResult.Ignored,
+            -> applyEventLocked(VoiceSessionEvent.ActionDeferred)
         }
-        dispatchEventAsync(terminal)
     }
 
     private fun speak(text: String) {
@@ -337,6 +387,7 @@ class VoiceSessionRuntime(
                 scope.launch {
                     effectMutex.withLock {
                         ttsInFlight = false
+                        display.clear()
                         val shouldEndSession = terminalSpeechEndsSession
                         terminalSpeechEndsSession = false
                         if (!closed.get() && shouldEndSession) {
@@ -351,6 +402,35 @@ class VoiceSessionRuntime(
         }
         try {
             if (text.isBlank()) terminal() else tts.speak(text, terminal)
+        } catch (_: RuntimeException) {
+            terminal()
+        }
+    }
+
+    private fun speakNoSpeechRetryLocked() {
+        capture.pauseForTts()
+        ttsInFlight = true
+        terminalSpeechEndsSession = false
+        val terminalDelivered = AtomicBoolean()
+        val terminal = {
+            if (terminalDelivered.compareAndSet(false, true)) {
+                scope.launch {
+                    effectMutex.withLock {
+                        ttsInFlight = false
+                        if (
+                            !closed.get() &&
+                            noSpeechRetries == 1 &&
+                            coordinator.state !in setOf(VoiceSessionState.IDLE, VoiceSessionState.ENDING)
+                        ) {
+                            capture.resumeCommandCapture()
+                        }
+                    }
+                }
+            }
+            Unit
+        }
+        try {
+            tts.speak(NO_SPEECH_MESSAGE, terminal)
         } catch (_: RuntimeException) {
             terminal()
         }
@@ -378,6 +458,8 @@ class VoiceSessionRuntime(
         conversationJob = null
         ttsInFlight = false
         terminalSpeechEndsSession = false
+        activeActionCommandId = null
+        runCatching { display.clear() }
         runCatching { tts.cancelCurrent() }
         restoreWakeAudioLocked()
         applyEventLocked(VoiceSessionEvent.CleanupCompleted)
@@ -391,64 +473,30 @@ class VoiceSessionRuntime(
         }
     }
 
-    private fun trackingEventsFor(
-        effect: VoiceSessionEffect.ExecuteShortcut,
-        result: DispatchResult?,
-    ): List<AlayaTrackingEvent> {
-        val phases = when (result) {
-            DispatchResult.ActivityLaunchRequested -> listOf(
-                TrackingPhase.REQUESTED to "requested",
-                TrackingPhase.STARTED to "activity_launch_requested",
-            )
-            DispatchResult.NotificationFallbackPublished -> listOf(
-                TrackingPhase.REQUESTED to "pending_notification_fallback",
-            )
-            DispatchResult.PendingUnlock -> listOf(
-                TrackingPhase.REQUESTED to "pending_unlock",
-            )
-            DispatchResult.NotificationPermissionDenied -> listOf(
-                TrackingPhase.REQUESTED to "pending_notification_permission_denied",
-            )
-            DispatchResult.DeliveryPending -> listOf(
-                TrackingPhase.REQUESTED to "pending_delivery",
-            )
-            DispatchResult.NotificationFallbackFailed -> listOf(
-                TrackingPhase.REQUESTED to "requested",
-                TrackingPhase.FAILED to "notification_fallback_failed",
-            )
-            DispatchResult.Expired -> listOf(
-                TrackingPhase.REQUESTED to "requested",
-                TrackingPhase.FAILED to "expired",
-            )
-            DispatchResult.NoPending -> listOf(
-                TrackingPhase.REQUESTED to "requested",
-                TrackingPhase.FAILED to "no_pending_action",
-            )
-            DispatchResult.Ignored -> listOf(
-                TrackingPhase.REQUESTED to "requested",
-                TrackingPhase.FAILED to "ignored",
-            )
-            null -> listOf(
-                TrackingPhase.REQUESTED to "requested",
-                TrackingPhase.FAILED to "dispatch_exception",
-            )
-        }
-        return phases.map { (phase, summary) ->
-            AlayaTrackingEvent(
-                eventId = eventId.next(),
-                sessionId = effect.sessionId,
-                actionId = effect.action,
-                phase = phase,
-                timestampEpochMs = nowEpochMs(),
-                resultSummary = summary,
-            )
+    private suspend fun handleActionOutcome(outcome: VoiceActionOutcome) {
+        outcomeTrackingChannel.send(outcome)
+        if (
+            outcome.phase in terminalTrackingPhases &&
+            outcome.commandId == activeActionCommandId
+        ) {
+            dispatchEvent(VoiceSessionEvent.ActionCompleted)
         }
     }
+
+    private fun VoiceActionOutcome.toTrackingEvent(): AlayaTrackingEvent = AlayaTrackingEvent(
+        eventId = eventId.next(),
+        sessionId = sessionId,
+        actionId = action,
+        phase = phase,
+        timestampEpochMs = nowEpochMs(),
+        resultSummary = resultSummary,
+        commandId = commandId,
+    )
 
     private fun launchReplay() {
         scope.launch {
             try {
-                tracker.replayPending()
+                tracker.replayPendingImmediately()
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
             }
@@ -463,5 +511,14 @@ class VoiceSessionRuntime(
         effectMutex.withLock {
             if (!closed.get()) applyEventLocked(event)
         }
+    }
+
+    private companion object {
+        const val NO_SPEECH_MESSAGE = "没有听清"
+        val terminalTrackingPhases = setOf(
+            TrackingPhase.SUCCEEDED,
+            TrackingPhase.FAILED,
+            TrackingPhase.CANCELLED,
+        )
     }
 }

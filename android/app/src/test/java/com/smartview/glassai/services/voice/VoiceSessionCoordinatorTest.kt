@@ -58,6 +58,16 @@ class VoiceSessionCoordinatorTest {
     }
 
     @Test
+    fun `punctuated wake prefixed exit words use shared normalization`() {
+        val subject = readyCoordinator("s1")
+
+        val effects = subject.onEvent(VoiceSessionEvent.CommandRecognized("小乐，退出！", null))
+
+        assertEquals(listOf(VoiceSessionEffect.CancelTimeout, VoiceSessionEffect.EndSession), effects)
+        assertFalse(effects.any { it is VoiceSessionEffect.SendToAlaya })
+    }
+
+    @Test
     fun `a second wake outside idle is ignored`() {
         val subject = VoiceSessionCoordinator()
 
@@ -79,6 +89,18 @@ class VoiceSessionCoordinatorTest {
             subject.onEvent(VoiceSessionEvent.TtsCompleted),
         )
         assertEquals(VoiceSessionState.ALAYA_DIALOG_LISTENING, subject.state)
+    }
+
+    @Test
+    fun `typed conversation failure ends without coordinator resend`() {
+        val subject = readyCoordinator("s1")
+        subject.onEvent(VoiceSessionEvent.CommandRecognized("你好", null))
+
+        val effects = subject.onEvent(VoiceSessionEvent.AlayaReplyFailed)
+
+        assertFalse(effects.any { it is VoiceSessionEffect.ConnectToAlaya })
+        assertFalse(effects.any { it is VoiceSessionEffect.SendToAlaya })
+        assertEquals(VoiceSessionState.ENDING, subject.state)
     }
 
     @Test
@@ -178,7 +200,6 @@ class VoiceSessionCoordinatorTest {
             readyCoordinator("failure").also {
                 it.onEvent(VoiceSessionEvent.CommandRecognized("你好", null))
                 it.onEvent(VoiceSessionEvent.AlayaReplyFailed)
-                it.onEvent(VoiceSessionEvent.GatewayFailed)
             },
         )
 

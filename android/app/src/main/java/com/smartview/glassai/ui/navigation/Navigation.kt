@@ -28,6 +28,7 @@ import com.meta.wearable.dat.core.types.PermissionStatus
 import com.smartview.glassai.R
 import com.smartview.glassai.services.voice.ACTION_EXECUTE_VOICE_ACTION
 import com.smartview.glassai.services.voice.EXTRA_VOICE_ACTION_ID
+import com.smartview.glassai.services.voice.EXTRA_VOICE_COMMAND_ID
 import com.smartview.glassai.services.voice.VoiceActionDispatcher
 import com.smartview.glassai.services.voice.parseVoiceActionId
 import com.smartview.glassai.ui.screens.*
@@ -87,7 +88,8 @@ fun TurboMetaNavigation(
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.action != ACTION_EXECUTE_VOICE_ACTION) return
                 val action = parseVoiceActionId(intent.getStringExtra(EXTRA_VOICE_ACTION_ID)) ?: return
-                if (voiceActionDispatcher.acceptApplicationScopedBroadcast(action) ==
+                val commandId = intent.getStringExtra(EXTRA_VOICE_COMMAND_ID) ?: return
+                if (voiceActionDispatcher.acceptApplicationScopedBroadcast(action, commandId) ==
                     com.smartview.glassai.services.voice.DispatchResult.DeliveryPending
                 ) {
                     wakeWordNavigationController.onPendingAction()

@@ -380,6 +380,8 @@ fun SettingsScreen(
                         wakeWordSettingsState.isActivelyListening -> stringResource(R.string.wakeword_enabled_desc)
                         wakeWordSettingsState.actualStatus == WakeWordListeningStatus.STARTING ->
                             stringResource(R.string.wakeword_starting_desc)
+                        wakeWordSettingsState.actualStatus == WakeWordListeningStatus.PAUSED_FOR_LIVE_AI ->
+                            stringResource(R.string.wakeword_paused_live_ai_desc)
                         else -> stringResource(R.string.wakeword_unavailable_desc)
                     },
                     checked = wakeWordSettingsState.desiredEnabled,

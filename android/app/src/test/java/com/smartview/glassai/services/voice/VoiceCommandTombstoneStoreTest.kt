@@ -12,8 +12,10 @@ class VoiceCommandTombstoneStoreTest {
     fun `same command id is accepted only once across new ingestor and dispatcher instances`() {
         var persistedIds = emptyList<String>()
         val firstDispatcher = VoiceActionDispatcher(fakePlatform(false), clockAt(1_000), fixedCommandIds(COMMAND_1))
+        firstDispatcher.dispatch(VoiceActionId.LIVE_AI, "session-1")
         val first = VoiceActionIntentIngestor(
             tombstones = tombstones({ persistedIds }, { persistedIds = it }),
+            matchesPending = firstDispatcher::matchesPendingCommand,
             accept = { action, commandId -> firstDispatcher.acceptActionIntent(action, commandId) },
         )
 
@@ -23,6 +25,7 @@ class VoiceCommandTombstoneStoreTest {
         val restartedDispatcher = VoiceActionDispatcher(fakePlatform(false), clockAt(2_000), fixedCommandIds(COMMAND_2))
         val restarted = VoiceActionIntentIngestor(
             tombstones = tombstones({ persistedIds }, { persistedIds = it }),
+            matchesPending = restartedDispatcher::matchesPendingCommand,
             accept = { action, commandId -> restartedDispatcher.acceptActionIntent(action, commandId) },
         )
 
@@ -89,6 +92,25 @@ class VoiceCommandTombstoneStoreTest {
         assertFalse(ingestor.ingest(ACTION_EXECUTE_VOICE_ACTION, VoiceActionId.LIVE_AI.name, "guessable") { consumed = true })
         assertFalse(ingestor.ingest(ACTION_EXECUTE_VOICE_ACTION, "rtmp_stream", COMMAND_1) { consumed = true })
 
+        assertEquals(0, tombstoneCalls)
+        assertFalse(consumed)
+    }
+
+    @Test
+    fun `external intent without exact current pending command is rejected before tombstone`() {
+        var tombstoneCalls = 0
+        var consumed = false
+        val ingestor = VoiceActionIntentIngestor(
+            tombstones = VoiceCommandTombstoneStore { tombstoneCalls += 1; true },
+            matchesPending = { _, _ -> false },
+            accept = { _, _ -> error("non-pending intent must not be accepted") },
+        )
+
+        assertFalse(
+            ingestor.ingest(ACTION_EXECUTE_VOICE_ACTION, VoiceActionId.LIVE_AI.name, COMMAND_1) {
+                consumed = true
+            },
+        )
         assertEquals(0, tombstoneCalls)
         assertFalse(consumed)
     }

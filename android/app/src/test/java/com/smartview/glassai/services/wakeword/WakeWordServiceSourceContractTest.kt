@@ -33,8 +33,20 @@ class WakeWordServiceSourceContractTest {
         assertTrue(serviceSource.contains("voiceRuntime.onWake("))
         assertTrue(serviceSource.contains("voiceRuntime.onCommand(event.text)"))
         assertTrue(serviceSource.contains("voiceRuntime.onNoSpeech()"))
+        assertTrue(serviceSource.contains("voiceRuntime.onAsrUnavailable()"))
         assertTrue(serviceSource.contains("DataStoreVoiceShortcutStore(this)"))
         assertTrue(serviceSource.contains("VoiceActionDispatcher.getInstance(applicationContext)"))
+    }
+
+    @Test
+    fun `ASR unavailable is recovered as a session event without stopping microphone service`() {
+        val serviceSource = serviceSource()
+        val branchStart = serviceSource.indexOf("PhoneCaptureEvent.AsrUnavailable")
+        val nextBranch = serviceSource.indexOf("PhoneCaptureEvent.PhoneMicrophoneUnavailable", branchStart)
+        val branch = serviceSource.substring(branchStart, nextBranch)
+
+        assertTrue(branch.contains("voiceRuntime.onAsrUnavailable()"))
+        assertFalse(branch.contains("stopSelf"))
     }
 
     @Test
@@ -110,6 +122,25 @@ class WakeWordServiceSourceContractTest {
         assertTrue(serviceSource.contains("CredentialRefreshingPhoneCommandAsr"))
         assertTrue(serviceSource.contains("CredentialRefreshingVoiceSessionGateway"))
         assertTrue(serviceSource.contains("connectionStore::credentials"))
+    }
+
+    @Test
+    fun `Live AI owns the phone microphone before either provider starts recording`() {
+        val wakeService = serviceSource()
+        val viewModelSource = File(
+            findAndroidRoot(),
+            "app/src/main/java/com/smartview/glassai/viewmodels/OmniRealtimeViewModel.kt",
+        ).readText()
+
+        assertTrue(wakeService.contains("registerWakeRoute(wakeAudioRoute)"))
+        assertTrue(wakeService.contains("ApplicationVoiceAudioOwnershipController.instance.isLiveAiActive"))
+        assertTrue(wakeService.contains("pauseForLiveAi"))
+        assertTrue(wakeService.contains("resumeAfterLiveAiIfEnabled"))
+        assertTrue(wakeService.contains("WakeWordListeningStatus.PAUSED_FOR_LIVE_AI"))
+        assertTrue(viewModelSource.contains("liveAiMicrophoneRoute.start(microphoneProvider)"))
+        assertTrue(viewModelSource.contains("LiveAiMicrophoneProvider.OMNI -> omniService?.startRecording()"))
+        assertTrue(viewModelSource.contains("LiveAiMicrophoneProvider.GEMINI -> geminiService?.startRecording()"))
+        assertTrue(viewModelSource.contains("liveAiMicrophoneRoute.stop()"))
     }
 
     private fun serviceSource(): String = File(

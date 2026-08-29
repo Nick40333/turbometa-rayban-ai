@@ -54,12 +54,15 @@ import com.smartview.glassai.utils.APIKeyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import java.io.ByteArrayOutputStream
@@ -103,7 +106,9 @@ class QuickVisionService : Service() {
     private lateinit var quickVisionStorage: QuickVisionStorage
     private lateinit var modeManager: QuickVisionModeManager
     private lateinit var alayaStore: EncryptedAlayaConnectionStore
+    private lateinit var alayaHttpClient: OkHttpClient
     private lateinit var alayaGateway: AlayaGatewayClient
+    private lateinit var alayaResources: QuickVisionAlayaResources
     private lateinit var analysisCoordinator: QuickVisionAnalysisCoordinator<Bitmap>
     private val mainHandler = Handler(Looper.getMainLooper())
     private var systemLocale: Locale = Locale.getDefault()  // 系统语言，用于状态提示
@@ -129,7 +134,13 @@ class QuickVisionService : Service() {
         quickVisionStorage = QuickVisionStorage.getInstance(this)
         modeManager = QuickVisionModeManager.getInstance(this)
         alayaStore = EncryptedAlayaConnectionStore(this)
-        alayaGateway = AlayaGatewayClient(OkHttpClient())
+        alayaHttpClient = OkHttpClient()
+        alayaGateway = AlayaGatewayClient(alayaHttpClient)
+        alayaResources = QuickVisionAlayaResources(
+            closeGateway = { alayaGateway.close() },
+            evictConnections = { alayaHttpClient.connectionPool.evictAll() },
+            shutdownDispatcher = { alayaHttpClient.dispatcher.executorService.shutdown() },
+        )
         val alayaPort = GatewayAlayaVisionPort(alayaGateway)
         val orchestrator = AlayaVisionOrchestrator(
             VisionTierRouter(),
@@ -165,9 +176,10 @@ class QuickVisionService : Service() {
     override fun onDestroy() {
         Log.d(TAG, "Service onDestroy")
         serviceDestroyed = true
+        scope.cancel()
+        runBlocking(Dispatchers.IO) { closeAlayaResources() }
         if (::ttsCoordinator.isInitialized) ttsCoordinator.destroy()
         cleanup()
-        scope.cancel()
 
         // Keep the existing completion broadcast available to Quick Vision observers.
         broadcastStatus("finished")
@@ -290,8 +302,16 @@ class QuickVisionService : Service() {
                 speakAndWait(getLocalizedString("error"))
                 broadcastStatus("error")
                 finishService()
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    closeAlayaResources()
+                }
             }
         }
+    }
+
+    private suspend fun closeAlayaResources() {
+        if (::alayaResources.isInitialized) alayaResources.close()
     }
 
     private suspend fun ensureAlayaConnected() {

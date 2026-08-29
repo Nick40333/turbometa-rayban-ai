@@ -65,6 +65,7 @@ class MainActivity : AppCompatActivity() {
     private val voiceActionIntentIngestor by lazy {
         VoiceActionIntentIngestor(
             tombstones = SharedPreferencesVoiceCommandTombstoneStore(applicationContext),
+            matchesPending = voiceActionDispatcher::matchesPendingCommand,
             accept = { action, commandId ->
                 voiceActionDispatcher.acceptActionIntent(action, commandId)
             },

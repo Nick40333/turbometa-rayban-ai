@@ -6,7 +6,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
+import android.content.BroadcastReceiver
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
@@ -39,7 +41,7 @@ internal fun interface ElapsedClock {
 internal interface VoiceActionPlatform {
     fun isDeviceLocked(): Boolean
     fun requestActionHost(action: VoiceActionId, commandId: String): ActionHostRequestResult
-    fun signalPendingAction(action: VoiceActionId)
+    fun signalPendingAction(action: VoiceActionId, commandId: String)
     fun requestUnlock()
     fun clearPendingDelivery()
 }
@@ -49,6 +51,13 @@ internal data class PendingVoiceAction(
     val sessionId: String,
     val createdElapsedMs: Long,
     val commandId: String,
+    val awaitingUnlock: Boolean,
+)
+
+data class VoiceActionDispatchReceipt(
+    val result: DispatchResult,
+    val commandId: String,
+    val initialOutcomes: List<VoiceActionOutcome>,
 )
 
 enum class DispatchResult {
@@ -71,6 +80,28 @@ internal object RandomVoiceCommandIdGenerator : VoiceCommandIdGenerator {
     override fun nextCommandId(): String = UUID.randomUUID().toString()
 }
 
+internal interface VoiceUnlockObserver {
+    fun start(onUserPresent: () -> Unit)
+    fun stop()
+}
+
+private object NoopVoiceUnlockObserver : VoiceUnlockObserver {
+    override fun start(onUserPresent: () -> Unit) = Unit
+    override fun stop() = Unit
+}
+
+internal fun interface VoicePendingActionExpiry {
+    fun cancel()
+}
+
+internal fun interface VoicePendingActionExpiryScheduler {
+    fun schedule(delayMs: Long, operation: () -> Unit): VoicePendingActionExpiry
+}
+
+private object NoopVoicePendingActionExpiryScheduler : VoicePendingActionExpiryScheduler {
+    override fun schedule(delayMs: Long, operation: () -> Unit) = VoicePendingActionExpiry {}
+}
+
 internal enum class NotificationFallbackResult {
     Published,
     PermissionDenied,
@@ -88,20 +119,65 @@ internal class VoiceActionDispatcher(
     private val platform: VoiceActionPlatform,
     private val clock: ElapsedClock,
     private val commandIdGenerator: VoiceCommandIdGenerator = RandomVoiceCommandIdGenerator,
+    private val outcomeBus: VoiceActionOutcomeBus = NoopVoiceActionOutcomeBus,
+    private val unlockObserver: VoiceUnlockObserver = NoopVoiceUnlockObserver,
+    private val expiryScheduler: VoicePendingActionExpiryScheduler = NoopVoicePendingActionExpiryScheduler,
 ) {
     private var pending: PendingVoiceAction? = null
+    private var pendingExpiry: VoicePendingActionExpiry? = null
 
     @Synchronized
     fun dispatch(action: VoiceActionId, sessionId: String): DispatchResult {
-        if (pending != null) platform.clearPendingDelivery()
+        val receipt = dispatchWithReceipt(action, sessionId)
+        receipt.initialOutcomes.forEach(outcomeBus::publish)
+        return receipt.result
+    }
+
+    @Synchronized
+    fun dispatchWithReceipt(action: VoiceActionId, sessionId: String): VoiceActionDispatchReceipt {
+        pending?.let { previous ->
+            publishOutcome(previous, TrackingPhase.CANCELLED, "replaced_by_new_command")
+            clearPending()
+        }
         val commandId = commandIdGenerator.nextCommandId()
-        pending = PendingVoiceAction(action, sessionId, clock.nowMs(), commandId)
-        if (platform.isDeviceLocked()) {
+        val locked = platform.isDeviceLocked()
+        val created = PendingVoiceAction(action, sessionId, clock.nowMs(), commandId, awaitingUnlock = locked)
+        pending = created
+        scheduleExpiry(created)
+        if (locked) {
+            unlockObserver.start { resumePendingAfterUnlock() }
             platform.requestUnlock()
-            return DispatchResult.PendingUnlock
+            return VoiceActionDispatchReceipt(
+                DispatchResult.PendingUnlock,
+                commandId,
+                listOf(outcome(created, TrackingPhase.REQUESTED, "pending_unlock")),
+            )
         }
 
-        return when (platform.requestActionHost(action, commandId)) {
+        val result = requestActionHost(created)
+        val requested = outcome(created, TrackingPhase.REQUESTED, requestedSummary(result))
+        val initial = if (result == DispatchResult.NotificationFallbackFailed) {
+            listOf(requested, outcome(created, TrackingPhase.FAILED, "notification_fallback_failed"))
+        } else {
+            listOf(requested)
+        }
+        return VoiceActionDispatchReceipt(result, commandId, initial)
+    }
+
+    private fun requestedSummary(result: DispatchResult): String = when (result) {
+        DispatchResult.ActivityLaunchRequested -> "requested"
+        DispatchResult.NotificationFallbackPublished -> "pending_notification_fallback"
+        DispatchResult.NotificationPermissionDenied -> "pending_notification_permission_denied"
+        DispatchResult.NotificationFallbackFailed -> "requested"
+        DispatchResult.DeliveryPending -> "pending_delivery"
+        DispatchResult.PendingUnlock -> "pending_unlock"
+        DispatchResult.Expired -> "expired"
+        DispatchResult.NoPending -> "no_pending_action"
+        DispatchResult.Ignored -> "ignored"
+    }
+
+    private fun requestActionHost(action: PendingVoiceAction): DispatchResult =
+        when (platform.requestActionHost(action.action, action.commandId)) {
             ActionHostRequestResult.ActivityLaunchRequested ->
                 DispatchResult.ActivityLaunchRequested
             ActionHostRequestResult.NotificationFallbackPublished ->
@@ -111,32 +187,27 @@ internal class VoiceActionDispatcher(
             ActionHostRequestResult.NotificationFallbackFailed ->
                 DispatchResult.NotificationFallbackFailed
         }
-    }
 
     @Synchronized
     fun acceptActionIntent(action: VoiceActionId, commandId: String): DispatchResult {
         val current = pending
         if (current != null && isExpired(current)) {
-            clearPending()
+            expirePending(current)
             return DispatchResult.Expired
         }
-        if (current != null && (current.action != action || current.commandId != commandId)) {
+        if (current == null || current.action != action || current.commandId != commandId) {
             return DispatchResult.Ignored
         }
-        if (current == null) {
-            pending = PendingVoiceAction(
-                action = action,
-                sessionId = "",
-                createdElapsedMs = clock.nowMs(),
-                commandId = commandId,
-            )
-        }
         if (platform.isDeviceLocked()) {
+            pending = current.copy(awaitingUnlock = true)
+            unlockObserver.start { resumePendingAfterUnlock() }
             platform.requestUnlock()
             return DispatchResult.PendingUnlock
         }
 
-        platform.signalPendingAction(action)
+        if (current.awaitingUnlock) pending = current.copy(awaitingUnlock = false)
+        unlockObserver.stop()
+        platform.signalPendingAction(action, commandId)
         return DispatchResult.DeliveryPending
     }
 
@@ -148,22 +219,18 @@ internal class VoiceActionDispatcher(
      * arbitrary route or Intent.
      */
     @Synchronized
-    fun acceptApplicationScopedBroadcast(action: VoiceActionId): DispatchResult {
+    fun acceptApplicationScopedBroadcast(action: VoiceActionId, commandId: String): DispatchResult {
         val current = pending
         if (current != null && isExpired(current)) {
-            clearPending()
+            expirePending(current)
             return DispatchResult.Expired
         }
-        if (current != null && current.action != action) return DispatchResult.Ignored
-        if (current == null) {
-            pending = PendingVoiceAction(
-                action = action,
-                sessionId = "",
-                createdElapsedMs = clock.nowMs(),
-                commandId = commandIdGenerator.nextCommandId(),
-            )
+        if (current == null || current.action != action || current.commandId != commandId) {
+            return DispatchResult.Ignored
         }
         if (platform.isDeviceLocked()) {
+            pending = current.copy(awaitingUnlock = true)
+            unlockObserver.start { resumePendingAfterUnlock() }
             platform.requestUnlock()
             return DispatchResult.PendingUnlock
         }
@@ -174,20 +241,27 @@ internal class VoiceActionDispatcher(
     fun resumePendingAfterUnlock(): DispatchResult {
         val action = pending ?: return DispatchResult.NoPending
         if (isExpired(action)) {
-            clearPending()
+            expirePending(action)
             return DispatchResult.Expired
         }
         if (platform.isDeviceLocked()) return DispatchResult.PendingUnlock
+        if (!action.awaitingUnlock) return DispatchResult.DeliveryPending
 
-        platform.signalPendingAction(action.action)
-        return DispatchResult.DeliveryPending
+        val resumed = action.copy(awaitingUnlock = false)
+        pending = resumed
+        unlockObserver.stop()
+        val result = requestActionHost(resumed)
+        if (result == DispatchResult.NotificationFallbackFailed) {
+            publishOutcome(resumed, TrackingPhase.FAILED, "notification_fallback_failed")
+        }
+        return result
     }
 
     @Synchronized
     fun pendingActionForDelivery(): PendingVoiceAction? {
         val action = pending ?: return null
         if (isExpired(action)) {
-            clearPending()
+            expirePending(action)
             return null
         }
         if (platform.isDeviceLocked()) return null
@@ -197,8 +271,20 @@ internal class VoiceActionDispatcher(
     @Synchronized
     fun acknowledgeDelivery(delivered: PendingVoiceAction): Boolean {
         if (pending !== delivered) return false
+        publishOutcome(delivered, TrackingPhase.STARTED, "navigation_acknowledged")
+        publishOutcome(delivered, TrackingPhase.SUCCEEDED, "navigation_succeeded")
         clearPending()
         return true
+    }
+
+    @Synchronized
+    fun matchesPendingCommand(action: VoiceActionId, commandId: String): Boolean {
+        val current = pending ?: return false
+        if (isExpired(current)) {
+            expirePending(current)
+            return false
+        }
+        return current.action == action && current.commandId == commandId
     }
 
     @Synchronized
@@ -209,8 +295,52 @@ internal class VoiceActionDispatcher(
 
     private fun clearPending() {
         pending = null
+        pendingExpiry?.cancel()
+        pendingExpiry = null
+        unlockObserver.stop()
         platform.clearPendingDelivery()
     }
+
+    private fun expirePending(action: PendingVoiceAction) {
+        publishOutcome(action, TrackingPhase.FAILED, "expired")
+        clearPending()
+    }
+
+    private fun scheduleExpiry(action: PendingVoiceAction) {
+        pendingExpiry?.cancel()
+        pendingExpiry = expiryScheduler.schedule(PENDING_ACTION_TTL_MS + 1L) {
+            expirePendingIfCurrent(action.commandId)
+        }
+    }
+
+    @Synchronized
+    private fun expirePendingIfCurrent(commandId: String) {
+        val current = pending?.takeIf { it.commandId == commandId } ?: return
+        val remaining = PENDING_ACTION_TTL_MS - (clock.nowMs() - current.createdElapsedMs)
+        if (remaining >= 0L) {
+            pendingExpiry = expiryScheduler.schedule(remaining + 1L) {
+                expirePendingIfCurrent(commandId)
+            }
+            return
+        }
+        expirePending(current)
+    }
+
+    private fun publishOutcome(action: PendingVoiceAction, phase: TrackingPhase, summary: String) {
+        outcomeBus.publish(outcome(action, phase, summary))
+    }
+
+    private fun outcome(
+        action: PendingVoiceAction,
+        phase: TrackingPhase,
+        summary: String,
+    ): VoiceActionOutcome = VoiceActionOutcome(
+        commandId = action.commandId,
+        sessionId = action.sessionId,
+        action = action.action,
+        phase = phase,
+        resultSummary = summary,
+    )
 
     companion object {
         internal const val PENDING_ACTION_TTL_MS = 60_000L
@@ -222,8 +352,54 @@ internal class VoiceActionDispatcher(
             instance ?: VoiceActionDispatcher(
                 platform = AndroidVoiceActionPlatform(context.applicationContext),
                 clock = ElapsedClock(SystemClock::elapsedRealtime),
+                outcomeBus = ApplicationVoiceActionOutcomeBus,
+                unlockObserver = SystemUserPresentObserver(context.applicationContext),
+                expiryScheduler = HandlerVoicePendingActionExpiryScheduler(Handler(Looper.getMainLooper())),
             ).also { instance = it }
         }
+    }
+}
+
+private class HandlerVoicePendingActionExpiryScheduler(
+    private val handler: Handler,
+) : VoicePendingActionExpiryScheduler {
+    override fun schedule(delayMs: Long, operation: () -> Unit): VoicePendingActionExpiry {
+        val runnable = Runnable(operation)
+        check(handler.postDelayed(runnable, delayMs)) { "Unable to schedule voice action expiry" }
+        return VoicePendingActionExpiry { handler.removeCallbacks(runnable) }
+    }
+}
+
+private class SystemUserPresentObserver(
+    private val context: Context,
+) : VoiceUnlockObserver {
+    private var callback: (() -> Unit)? = null
+    private var registered = false
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_USER_PRESENT) callback?.invoke()
+        }
+    }
+
+    @Synchronized
+    override fun start(onUserPresent: () -> Unit) {
+        callback = onUserPresent
+        if (registered) return
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(Intent.ACTION_USER_PRESENT),
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+        registered = true
+    }
+
+    @Synchronized
+    override fun stop() {
+        callback = null
+        if (!registered) return
+        runCatching { context.unregisterReceiver(receiver) }
+        registered = false
     }
 }
 
@@ -267,11 +443,12 @@ private class AndroidVoiceActionPlatform(
     override fun requestActionHost(action: VoiceActionId, commandId: String): ActionHostRequestResult =
         hostLauncher.request(action, commandId)
 
-    override fun signalPendingAction(action: VoiceActionId) {
+    override fun signalPendingAction(action: VoiceActionId, commandId: String) {
         context.sendBroadcast(
             Intent(ACTION_EXECUTE_VOICE_ACTION)
                 .setPackage(context.packageName)
                 .putExtra(EXTRA_VOICE_ACTION_ID, action.name)
+                .putExtra(EXTRA_VOICE_COMMAND_ID, commandId)
         )
     }
 

@@ -61,6 +61,7 @@ internal class SharedPreferencesVoiceCommandTombstoneStore(
 
 internal class VoiceActionIntentIngestor(
     private val tombstones: VoiceCommandTombstoneStore,
+    private val matchesPending: (VoiceActionId, String) -> Boolean = { _, _ -> true },
     private val accept: (VoiceActionId, String) -> Unit,
 ) {
     fun ingest(
@@ -72,6 +73,7 @@ internal class VoiceActionIntentIngestor(
         if (intentAction != ACTION_EXECUTE_VOICE_ACTION) return false
         val action = parseVoiceActionId(actionIdValue) ?: return false
         val commandId = commandIdValue?.takeIf(::isValidVoiceCommandId) ?: return false
+        if (!matchesPending(action, commandId)) return false
         val firstReceipt = tombstones.markIfNew(commandId)
         markConsumed()
         if (!firstReceipt) return false

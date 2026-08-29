@@ -199,6 +199,28 @@ class PhoneWakeAndCommandCaptureTest {
         assertTrue(events.await().single() is PhoneCaptureEvent.PhoneMicrophoneUnavailable)
     }
 
+    @Test fun `ASR failure emits asr unavailable without impersonating microphone failure`() = runBlocking {
+        lateinit var capture: PhoneWakeAndCommandCapture
+        val microphone = CallbackMicrophone {
+            capture.onWakeDetected()
+            emit(shortArrayOf(20_000))
+            emit(shortArrayOf(0))
+        }
+        capture = PhoneWakeAndCommandCapture(
+            microphone,
+            FakeWakeDetector(),
+            FailingAsr(),
+            trailingSilenceSamples = 1,
+        )
+        val events = async { capture.events.toList(mutableListOf()) }
+
+        capture.startListening()
+        capture.stop()
+
+        assertTrue(events.await().any { it is PhoneCaptureEvent.AsrUnavailable })
+        assertFalse(events.await().any { it is PhoneCaptureEvent.PhoneMicrophoneUnavailable })
+    }
+
     @Test fun `capture cancellation is not reported as microphone failure`() = runBlocking {
         val capture = PhoneWakeAndCommandCapture(CancelledMicrophone(), FakeWakeDetector(), FakeAsr())
         val events = async { capture.events.toList(mutableListOf()) }
@@ -292,6 +314,12 @@ class PhoneWakeAndCommandCaptureTest {
             pcm.toList()
             transcriptionCount++
             return AsrResult("command-$transcriptionCount")
+        }
+    }
+
+    private class FailingAsr : PhoneCommandAsr {
+        override suspend fun transcribe(pcm: Flow<ByteArray>, sessionId: String): AsrResult {
+            error("ASR offline")
         }
     }
 }

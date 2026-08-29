@@ -11,6 +11,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 
 class VoiceActionDispatcherTest {
 
@@ -51,12 +53,64 @@ class VoiceActionDispatcherTest {
     @Test
     fun `locked device defers without requesting an activity launch`() {
         val platform = fakePlatform(locked = true)
-        val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000), fixedCommandIds(COMMAND_1))
+        val observer = FakeVoiceUnlockObserver()
+        val dispatcher = VoiceActionDispatcher(
+            platform,
+            clockAt(1_000),
+            fixedCommandIds(COMMAND_1),
+            unlockObserver = observer,
+        )
 
         assertEquals(DispatchResult.PendingUnlock, dispatcher.dispatch(VoiceActionId.LIVE_AI, "s1"))
         assertEquals(COMMAND_1, dispatcher.pendingAction()?.commandId)
         assertEquals(1, platform.unlockPromptCount)
         assertTrue(platform.hostLaunchRequests.isEmpty())
+        assertTrue(observer.isObserving)
+    }
+
+    @Test
+    fun `system user present resumes locked action by safely launching host`() {
+        val platform = fakePlatform(locked = true)
+        val observer = FakeVoiceUnlockObserver()
+        val dispatcher = VoiceActionDispatcher(
+            platform,
+            clockAt(1_000),
+            fixedCommandIds(COMMAND_1),
+            unlockObserver = observer,
+        )
+        dispatcher.dispatch(VoiceActionId.LIVE_AI, "s1")
+
+        platform.locked = false
+        observer.userPresent()
+
+        assertEquals(listOf(ActionHostRequest(VoiceActionId.LIVE_AI, COMMAND_1)), platform.hostLaunchRequests)
+        assertFalse(observer.isObserving)
+    }
+
+    @Test
+    fun `unlock host failure reports notification fallback failure on command outcome bus`() {
+        val platform = fakePlatform(locked = true).apply {
+            hostRequestResult = ActionHostRequestResult.NotificationFallbackFailed
+        }
+        val observer = FakeVoiceUnlockObserver()
+        val outcomes = RecordingVoiceActionOutcomeBus()
+        val dispatcher = VoiceActionDispatcher(
+            platform,
+            clockAt(1_000),
+            fixedCommandIds(COMMAND_1),
+            outcomes,
+            observer,
+        )
+        dispatcher.dispatch(VoiceActionId.WORD_LEARN, "s1")
+
+        platform.locked = false
+        observer.userPresent()
+
+        assertEquals(
+            listOf(TrackingPhase.REQUESTED, TrackingPhase.FAILED),
+            outcomes.published.map { it.phase },
+        )
+        assertTrue(outcomes.published.all { it.commandId == COMMAND_1 })
     }
 
     @Test
@@ -75,7 +129,7 @@ class VoiceActionDispatcherTest {
     }
 
     @Test
-    fun `resume after unlock signals consumer without clearing pending`() {
+    fun `resume after unlock launches host without clearing pending`() {
         val clock = MutableElapsedClock(1_000)
         val platform = fakePlatform(locked = true)
         val dispatcher = VoiceActionDispatcher(platform, clock, fixedCommandIds(COMMAND_1))
@@ -85,9 +139,9 @@ class VoiceActionDispatcherTest {
         platform.locked = false
         clock.nowMs = 61_000
 
-        assertEquals(DispatchResult.DeliveryPending, dispatcher.resumePendingAfterUnlock())
-        assertEquals(listOf(VoiceActionId.LEAN_EAT), platform.pendingSignals)
-        assertSame(pending, dispatcher.pendingAction())
+        assertEquals(DispatchResult.ActivityLaunchRequested, dispatcher.resumePendingAfterUnlock())
+        assertEquals(listOf(ActionHostRequest(VoiceActionId.LEAN_EAT, COMMAND_1)), platform.hostLaunchRequests)
+        assertEquals(pending?.copy(awaitingUnlock = false), dispatcher.pendingAction())
     }
 
     @Test
@@ -103,6 +157,83 @@ class VoiceActionDispatcherTest {
         assertTrue(platform.pendingSignals.isEmpty())
         assertEquals(1, platform.deliveryClearCount)
         assertNull(dispatcher.pendingAction())
+    }
+
+    @Test
+    fun `expired and replaced commands publish failed and cancelled outcomes`() {
+        val clock = MutableElapsedClock(1_000)
+        val platform = fakePlatform(locked = true)
+        val outcomes = RecordingVoiceActionOutcomeBus()
+        val dispatcher = VoiceActionDispatcher(
+            platform,
+            clock,
+            fixedCommandIds(COMMAND_1, COMMAND_2),
+            outcomes,
+        )
+        dispatcher.dispatch(VoiceActionId.LIVE_AI, "s1")
+        dispatcher.dispatch(VoiceActionId.WORD_LEARN, "s2")
+        clock.nowMs = 62_001
+
+        assertEquals(DispatchResult.Expired, dispatcher.resumePendingAfterUnlock())
+        assertEquals(
+            listOf(
+                TrackingPhase.REQUESTED,
+                TrackingPhase.CANCELLED,
+                TrackingPhase.REQUESTED,
+                TrackingPhase.FAILED,
+            ),
+            outcomes.published.map { it.phase },
+        )
+        assertEquals(COMMAND_1, outcomes.published[1].commandId)
+        assertEquals(COMMAND_2, outcomes.published.last().commandId)
+    }
+
+    @Test
+    fun `locked command expiry publishes failed without waiting for activity resume`() {
+        val clock = MutableElapsedClock(1_000)
+        val outcomes = RecordingVoiceActionOutcomeBus()
+        val expiry = FakeVoicePendingActionExpiryScheduler()
+        val dispatcher = VoiceActionDispatcher(
+            fakePlatform(locked = true),
+            clock,
+            fixedCommandIds(COMMAND_1),
+            outcomes,
+            FakeVoiceUnlockObserver(),
+            expiry,
+        )
+        dispatcher.dispatch(VoiceActionId.WORD_LEARN, "s-word")
+
+        clock.nowMs = 61_001
+        expiry.runPending()
+
+        assertNull(dispatcher.pendingAction())
+        assertEquals(
+            listOf(TrackingPhase.REQUESTED, TrackingPhase.FAILED),
+            outcomes.published.map { it.phase },
+        )
+        assertEquals("expired", outcomes.published.last().resultSummary)
+    }
+
+    @Test
+    fun `WordLearn navigation acknowledgement publishes complete command phases`() {
+        val outcomes = RecordingVoiceActionOutcomeBus()
+        val dispatcher = VoiceActionDispatcher(
+            fakePlatform(locked = false),
+            clockAt(1_000),
+            fixedCommandIds(COMMAND_1),
+            outcomes,
+        )
+        dispatcher.dispatch(VoiceActionId.WORD_LEARN, "s-word")
+
+        assertTrue(dispatcher.acknowledgeDelivery(requireNotNull(dispatcher.pendingAction())))
+
+        assertEquals(
+            listOf(TrackingPhase.REQUESTED, TrackingPhase.STARTED, TrackingPhase.SUCCEEDED),
+            outcomes.published.map { it.phase },
+        )
+        assertTrue(outcomes.published.all { it.commandId == COMMAND_1 })
+        assertTrue(outcomes.published.all { it.action == VoiceActionId.WORD_LEARN })
+        assertTrue(outcomes.published.all { it.sessionId == "s-word" })
     }
 
     @Test
@@ -138,17 +269,33 @@ class VoiceActionDispatcherTest {
     }
 
     @Test
-    fun `application scoped broadcast creates a safe pending action without launching a host`() {
+    fun `external activity intent is ignored without exact current pending command`() {
+        val dispatcher = VoiceActionDispatcher(
+            fakePlatform(locked = false),
+            clockAt(1_000),
+            fixedCommandIds(COMMAND_1),
+        )
+
+        assertEquals(
+            DispatchResult.Ignored,
+            dispatcher.acceptActionIntent(VoiceActionId.LIVE_AI, COMMAND_1),
+        )
+        assertNull(dispatcher.pendingAction())
+    }
+
+    @Test
+    fun `application scoped broadcast accepts only the exact current pending command`() {
         val platform = fakePlatform(locked = false)
         val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000), fixedCommandIds(COMMAND_1))
+        dispatcher.dispatch(VoiceActionId.WORD_LEARN, "s1")
 
         assertEquals(
             DispatchResult.DeliveryPending,
-            dispatcher.acceptApplicationScopedBroadcast(VoiceActionId.WORD_LEARN),
+            dispatcher.acceptApplicationScopedBroadcast(VoiceActionId.WORD_LEARN, COMMAND_1),
         )
         assertEquals(VoiceActionId.WORD_LEARN, dispatcher.pendingAction()?.action)
         assertEquals(COMMAND_1, dispatcher.pendingAction()?.commandId)
-        assertTrue(platform.hostLaunchRequests.isEmpty())
+        assertEquals(1, platform.hostLaunchRequests.size)
     }
 
     @Test
@@ -268,6 +415,45 @@ class VoiceActionDispatcherTest {
     }
 }
 
+internal class RecordingVoiceActionOutcomeBus : VoiceActionOutcomeBus {
+    val published = mutableListOf<VoiceActionOutcome>()
+    override val outcomes: Flow<VoiceActionOutcome> = emptyFlow()
+
+    override fun publish(outcome: VoiceActionOutcome) {
+        published += outcome
+    }
+}
+
+internal class FakeVoiceUnlockObserver : VoiceUnlockObserver {
+    private var callback: (() -> Unit)? = null
+    val isObserving: Boolean get() = callback != null
+
+    override fun start(onUserPresent: () -> Unit) {
+        callback = onUserPresent
+    }
+
+    override fun stop() {
+        callback = null
+    }
+
+    fun userPresent() {
+        callback?.invoke()
+    }
+}
+
+internal class FakeVoicePendingActionExpiryScheduler : VoicePendingActionExpiryScheduler {
+    private var operation: (() -> Unit)? = null
+
+    override fun schedule(delayMs: Long, operation: () -> Unit): VoicePendingActionExpiry {
+        this.operation = operation
+        return VoicePendingActionExpiry { this.operation = null }
+    }
+
+    fun runPending() {
+        operation?.also { operation = null }?.invoke()
+    }
+}
+
 internal data class ActionHostRequest(
     val action: VoiceActionId,
     val commandId: String,
@@ -289,7 +475,7 @@ internal class FakeVoiceActionPlatform(
         return hostRequestResult
     }
 
-    override fun signalPendingAction(action: VoiceActionId) {
+    override fun signalPendingAction(action: VoiceActionId, commandId: String) {
         pendingSignals += action
     }
 

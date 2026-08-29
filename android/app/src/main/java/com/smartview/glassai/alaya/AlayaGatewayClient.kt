@@ -52,6 +52,7 @@ class GatewayRequestTimeout(val method: String) : Exception("Alaya Gateway reque
 class GatewayDisconnected : Exception("Alaya Gateway disconnected")
 class GatewayClosed : Exception("Alaya Gateway was explicitly closed")
 class GatewayProtocolError(message: String) : Exception(message)
+class GatewayValidationError(message: String) : Exception(message)
 class InvalidAlayaToken : Exception("Alaya device token was rejected")
 
 class AlayaGatewayClient(

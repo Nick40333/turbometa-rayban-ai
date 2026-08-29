@@ -12,7 +12,8 @@ private const val LEGACY_PORCUPINE_ACCESS_KEY = "porcupine_access_key"
 enum class WakeWordListeningStatus {
     STOPPED,
     STARTING,
-    LISTENING;
+    LISTENING,
+    PAUSED_FOR_LIVE_AI;
 
     companion object {
         fun fromStored(value: String?): WakeWordListeningStatus =

@@ -1,6 +1,8 @@
 package com.smartview.glassai.services.voice
 
 import com.smartview.glassai.alaya.AlayaConnectionState
+import com.smartview.glassai.alaya.GatewayDisconnected
+import com.smartview.glassai.alaya.GatewayRequestTimeout
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -27,9 +29,20 @@ class VoiceSessionRuntimeTest {
         assertEquals(listOf(TrackingPhase.REQUESTED), fixture.tracker.queuedPhases)
 
         releaseRequested.complete(Unit)
+        listOf(TrackingPhase.STARTED, TrackingPhase.SUCCEEDED).forEach { phase ->
+            fixture.outcomes.publish(
+                VoiceActionOutcome(
+                    commandId = fixture.dispatcher.lastCommandId,
+                    sessionId = "session-1",
+                    action = VoiceActionId.QUICK_VISION,
+                    phase = phase,
+                    resultSummary = phase.name.lowercase(),
+                ),
+            )
+        }
         yield()
         assertEquals(
-            listOf(TrackingPhase.REQUESTED, TrackingPhase.STARTED),
+            listOf(TrackingPhase.REQUESTED, TrackingPhase.STARTED, TrackingPhase.SUCCEEDED),
             fixture.tracker.queuedPhases,
         )
         fixture.runtime.close()
@@ -47,6 +60,25 @@ class VoiceSessionRuntimeTest {
 
         assertEquals(listOf("你好"), fixture.tts.spokenTexts)
         assertEquals(listOf("resume", "pause", "resume"), fixture.capture.transitions)
+        fixture.runtime.close()
+    }
+
+    @Test
+    fun `Alaya deltas update session display and TTS terminal clears it`() = runBlocking {
+        val fixture = readyFixture()
+        fixture.conversation.replyWith("你", "好")
+
+        fixture.runtime.onCommand("今天怎么样")
+        yield()
+
+        assertEquals(listOf("你", "好"), fixture.display.deltas)
+        assertEquals(listOf("你好"), fixture.display.completedTexts)
+        assertEquals(0, fixture.display.clearCalls)
+
+        fixture.tts.completeCurrent()
+        yield()
+
+        assertEquals(1, fixture.display.clearCalls)
         fixture.runtime.close()
     }
 
@@ -105,6 +137,38 @@ class VoiceSessionRuntimeTest {
     }
 
     @Test
+    fun `adapter owned disconnect retry is not repeated by runtime or coordinator`() = runBlocking {
+        val fixture = readyFixture()
+        fixture.conversation.failAfterOwnedDisconnectRetry()
+        val connectsBeforeCommand = fixture.gateway.connectCalls
+
+        fixture.runtime.onCommand("需要联网的问题")
+        repeat(6) { yield() }
+
+        assertEquals(1, fixture.conversation.sendInvocations)
+        assertEquals(2, fixture.conversation.chatSendCount)
+        assertEquals(1, fixture.conversation.reconnectCount)
+        assertEquals(connectsBeforeCommand, fixture.gateway.connectCalls)
+        fixture.runtime.close()
+    }
+
+    @Test
+    fun `conversation timeout ends directly without reconnect or resend`() = runBlocking {
+        val fixture = readyFixture()
+        fixture.conversation.failWith(GatewayRequestTimeout("chat.send"))
+        val connectsBeforeCommand = fixture.gateway.connectCalls
+
+        fixture.runtime.onCommand("超时的问题")
+        repeat(6) { yield() }
+
+        assertEquals(1, fixture.conversation.sendInvocations)
+        assertEquals(1, fixture.conversation.chatSendCount)
+        assertEquals(0, fixture.conversation.reconnectCount)
+        assertEquals(connectsBeforeCommand, fixture.gateway.connectCalls)
+        fixture.runtime.close()
+    }
+
+    @Test
     fun `gateway recovery triggers tracking replay`() = runBlocking {
         val fixture = fixture()
         fixture.runtime.start()
@@ -121,11 +185,36 @@ class VoiceSessionRuntimeTest {
         val fixture = readyFixture()
 
         fixture.runtime.onNoSpeech()
+
+        assertEquals(listOf("没有听清"), fixture.tts.spokenTexts)
+        assertTrue(fixture.capture.ttsPaused)
+        fixture.tts.completeCurrent()
+        yield()
+
         fixture.runtime.onNoSpeech()
 
         assertEquals(VoiceSessionState.IDLE, fixture.runtime.state)
         assertEquals(1, fixture.gate.releaseCount)
         assertEquals(2, fixture.capture.resumeCount)
+        fixture.runtime.close()
+    }
+
+    @Test
+    fun `ASR unavailable prompts then ends session releases gate and restores wake capture`() = runBlocking {
+        val fixture = readyFixture()
+
+        fixture.runtime.onAsrUnavailable()
+
+        assertEquals(listOf("语音识别暂不可用"), fixture.tts.spokenTexts)
+        assertEquals(VoiceSessionState.ENDING, fixture.runtime.state)
+        assertEquals(0, fixture.gate.releaseCount)
+
+        fixture.tts.completeCurrent()
+        yield()
+
+        assertEquals(VoiceSessionState.IDLE, fixture.runtime.state)
+        assertEquals(1, fixture.gate.releaseCount)
+        assertEquals(1, fixture.capture.finishCount)
         fixture.runtime.close()
     }
 
@@ -161,6 +250,23 @@ class VoiceSessionRuntimeTest {
     }
 
     @Test
+    fun `Live AI audio takeover cancels voice TTS before releasing wake capture`() = runBlocking {
+        val fixture = readyFixture()
+        fixture.conversation.replyWith("还在说")
+        fixture.runtime.onCommand("说句话")
+        yield()
+        assertTrue(fixture.capture.ttsPaused)
+
+        fixture.runtime.releaseAudioForLiveAi()
+
+        assertEquals(VoiceSessionState.IDLE, fixture.runtime.state)
+        assertEquals(1, fixture.tts.cancelCalls)
+        assertEquals(1, fixture.capture.finishCount)
+        assertEquals(1, fixture.gate.releaseCount)
+        fixture.runtime.close()
+    }
+
+    @Test
     fun `notification fallback stays pending and is never tracked as started`() = runBlocking {
         val fixture = readyFixture()
         fixture.dispatcher.result = DispatchResult.NotificationFallbackPublished
@@ -176,7 +282,7 @@ class VoiceSessionRuntimeTest {
     }
 
     @Test
-    fun `locked dispatch stays pending and is never tracked as started`() = runBlocking {
+    fun `locked dispatch holds session pending and is never tracked as started`() = runBlocking {
         val fixture = readyFixture()
         fixture.dispatcher.result = DispatchResult.PendingUnlock
 
@@ -185,7 +291,63 @@ class VoiceSessionRuntimeTest {
 
         assertEquals(listOf(TrackingPhase.REQUESTED), fixture.tracker.queuedPhases)
         assertEquals(listOf("pending_unlock"), fixture.tracker.resultSummaries)
+        assertEquals(VoiceSessionState.WAITING_FOR_UNLOCK, fixture.runtime.state)
+        assertEquals(0, fixture.gate.releaseCount)
+        fixture.runtime.close()
+    }
+
+    @Test
+    fun `pending unlock waits for command outcome instead of becoming timeout`() = runBlocking {
+        val fixture = readyFixture()
+        fixture.dispatcher.result = DispatchResult.PendingUnlock
+
+        fixture.runtime.onCommand("单词学习")
+        yield()
+
+        assertEquals(VoiceSessionState.WAITING_FOR_UNLOCK, fixture.runtime.state)
+        assertEquals(0, fixture.gate.releaseCount)
+
+        fixture.outcomes.publish(
+            VoiceActionOutcome(
+                commandId = fixture.dispatcher.lastCommandId,
+                sessionId = "session-1",
+                action = VoiceActionId.WORD_LEARN,
+                phase = TrackingPhase.SUCCEEDED,
+                resultSummary = "navigation_succeeded",
+            ),
+        )
+        repeat(3) { yield() }
+
         assertEquals(VoiceSessionState.IDLE, fixture.runtime.state)
+        assertEquals(1, fixture.gate.releaseCount)
+        fixture.runtime.close()
+    }
+
+    @Test
+    fun `WordLearn outcome phases share command id and are handed to tracker`() = runBlocking {
+        val fixture = readyFixture()
+        fixture.runtime.onCommand("单词学习")
+        yield()
+        val commandId = fixture.dispatcher.lastCommandId
+
+        listOf(TrackingPhase.STARTED, TrackingPhase.SUCCEEDED).forEach { phase ->
+            fixture.outcomes.publish(
+                VoiceActionOutcome(
+                    commandId = commandId,
+                    sessionId = "session-1",
+                    action = VoiceActionId.WORD_LEARN,
+                    phase = phase,
+                    resultSummary = phase.name.lowercase(),
+                ),
+            )
+        }
+        repeat(4) { yield() }
+
+        assertEquals(
+            listOf(TrackingPhase.REQUESTED, TrackingPhase.STARTED, TrackingPhase.SUCCEEDED),
+            fixture.tracker.queuedPhases,
+        )
+        assertTrue(fixture.tracker.commandIds.all { it == commandId })
         fixture.runtime.close()
     }
 
@@ -313,6 +475,8 @@ class VoiceSessionRuntimeTest {
         val tts = FakeTts()
         val tracker = FakeTracker()
         val actionDispatcher = FakeDispatcher()
+        val outcomes = BufferedVoiceActionOutcomeBus()
+        val display = FakeDisplay()
         val gate = FakeGate()
         val gateway = FakeGateway()
         val runtime = VoiceSessionRuntime(
@@ -324,6 +488,8 @@ class VoiceSessionRuntimeTest {
             capture = capture,
             tts = tts,
             gate = gate,
+            actionOutcomes = outcomes,
+            display = display,
             workDispatcher = dispatcher,
             eventId = object : VoiceTrackingEventIdFactory {
                 private var next = 0
@@ -331,7 +497,7 @@ class VoiceSessionRuntimeTest {
             },
             nowEpochMs = { 123L },
         )
-        return Fixture(runtime, store, conversation, capture, tts, tracker, actionDispatcher, gate, gateway)
+        return Fixture(runtime, store, conversation, capture, tts, tracker, actionDispatcher, gate, gateway, outcomes, display)
     }
 
     private data class Fixture(
@@ -344,6 +510,8 @@ class VoiceSessionRuntimeTest {
         val dispatcher: FakeDispatcher,
         val gate: FakeGate,
         val gateway: FakeGateway,
+        val outcomes: VoiceActionOutcomeBus,
+        val display: FakeDisplay,
     )
 
     private class FakeShortcutStore : VoiceShortcutStore {
@@ -355,20 +523,41 @@ class VoiceSessionRuntimeTest {
 
     private class FakeConversation : AlayaConversation {
         private var parts: List<String> = emptyList()
-        private var failing = false
+        private var failure: Throwable? = null
+        private var ownedDisconnectRetry = false
+        var sendInvocations = 0
+        var chatSendCount = 0
+        var reconnectCount = 0
 
         fun replyWith(vararg parts: String) {
             this.parts = parts.toList()
-            failing = false
+            failure = null
+            ownedDisconnectRetry = false
         }
 
         fun failReplies() {
-            failing = true
+            failWith(IllegalStateException("offline"))
+        }
+
+        fun failWith(error: Throwable) {
+            failure = error
+            ownedDisconnectRetry = false
+        }
+
+        fun failAfterOwnedDisconnectRetry() {
+            failure = GatewayDisconnected()
+            ownedDisconnectRetry = true
         }
 
         override fun send(conversationId: String, text: String): Flow<AlayaConversationEvent> = flow {
-            if (failing) {
-                emit(AlayaConversationEvent.Failed(IllegalStateException("offline")))
+            sendInvocations++
+            chatSendCount++
+            if (ownedDisconnectRetry) {
+                reconnectCount++
+                chatSendCount++
+            }
+            failure?.let {
+                emit(AlayaConversationEvent.Failed(it))
                 return@flow
             }
             parts.forEach { emit(AlayaConversationEvent.Delta(it)) }
@@ -446,12 +635,14 @@ class VoiceSessionRuntimeTest {
     private class FakeTracker : VoiceSessionTracker {
         val queuedPhases = mutableListOf<TrackingPhase>()
         val resultSummaries = mutableListOf<String>()
+        val commandIds = mutableListOf<String?>()
         var replayCalls = 0
         var blockFirstSend: CompletableDeferred<Unit>? = null
 
         override suspend fun track(event: AlayaTrackingEvent) {
             queuedPhases += event.phase
             resultSummaries += event.resultSummary
+            commandIds += event.commandId
             if (queuedPhases.size == 1) blockFirstSend?.await()
         }
 
@@ -463,11 +654,40 @@ class VoiceSessionRuntimeTest {
     private class FakeDispatcher : VoiceSessionActionDispatcher {
         val actions = mutableListOf<VoiceActionId>()
         var result = DispatchResult.ActivityLaunchRequested
+        var lastCommandId = "78d63a8c-e68f-48d0-acad-2bf62bd64bf6"
 
-        override fun dispatch(action: VoiceActionId, sessionId: String): DispatchResult {
+        override fun dispatch(action: VoiceActionId, sessionId: String): VoiceActionDispatchReceipt {
             actions += action
-            return result
+            val requestedSummary = when (result) {
+                DispatchResult.NotificationFallbackPublished -> "pending_notification_fallback"
+                DispatchResult.PendingUnlock -> "pending_unlock"
+                DispatchResult.NotificationPermissionDenied -> "pending_notification_permission_denied"
+                DispatchResult.DeliveryPending -> "pending_delivery"
+                else -> "requested"
+            }
+            val outcomes = buildList {
+                add(outcome(sessionId, action, TrackingPhase.REQUESTED, requestedSummary))
+                when (result) {
+                    DispatchResult.NotificationFallbackFailed -> add(
+                        outcome(sessionId, action, TrackingPhase.FAILED, "notification_fallback_failed"),
+                    )
+                    DispatchResult.Expired -> add(outcome(sessionId, action, TrackingPhase.FAILED, "expired"))
+                    DispatchResult.NoPending -> add(
+                        outcome(sessionId, action, TrackingPhase.FAILED, "no_pending_action"),
+                    )
+                    DispatchResult.Ignored -> add(outcome(sessionId, action, TrackingPhase.FAILED, "ignored"))
+                    else -> Unit
+                }
+            }
+            return VoiceActionDispatchReceipt(result, lastCommandId, outcomes)
         }
+
+        private fun outcome(
+            sessionId: String,
+            action: VoiceActionId,
+            phase: TrackingPhase,
+            summary: String,
+        ) = VoiceActionOutcome(lastCommandId, sessionId, action, phase, summary)
     }
 
     private class FakeGate : VoiceSessionGate {
@@ -492,6 +712,24 @@ class VoiceSessionRuntimeTest {
         override suspend fun close() {
             closeCalls++
             if (throwOnClose) error("gateway close failed")
+        }
+    }
+
+    private class FakeDisplay : VoiceSessionDisplay {
+        val deltas = mutableListOf<String>()
+        val completedTexts = mutableListOf<String>()
+        var clearCalls = 0
+
+        override fun onDelta(text: String) {
+            deltas += text
+        }
+
+        override fun onCompleted(text: String) {
+            completedTexts += text
+        }
+
+        override fun clear() {
+            clearCalls++
         }
     }
 }

@@ -21,6 +21,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
+import com.smartview.glassai.alaya.GatewayDisconnected
+import com.smartview.glassai.alaya.GatewayProtocolError
+import com.smartview.glassai.alaya.GatewayValidationError
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -47,9 +50,11 @@ class AlayaTaskTrackerTest {
     }
 
     @Test
-    fun `retry backoff eventually moves a permanently failing head and continues FIFO`() = runBlocking {
+    fun `typed permanent protocol failure is retained locally after five retries and FIFO continues`() = runBlocking {
         val store = DataStoreAlayaTrackingQueueStore(InMemoryTrackingPreferencesDataStore())
-        val sender = RecordingTrackingConversation().apply { failOn("e1") }
+        val sender = RecordingTrackingConversation().apply {
+            failOn("e1") { GatewayProtocolError("rejected") }
+        }
         val scheduler = RecordingRetryScheduler()
         val tracker = AlayaTaskTracker(sender, store, scheduler)
         store.enqueue(event("e1"))
@@ -62,6 +67,57 @@ class AlayaTaskTrackerTest {
         assertEquals(6, sender.sentEventIds.count { it == "e1" })
         assertEquals(listOf("e2"), sender.sentEventIds.takeLast(1))
         assertTrue(store.pending().isEmpty())
+        assertEquals(listOf("e1"), store.failedRecords().map { it.event.eventId })
+        assertEquals(
+            AlayaTrackingPermanentFailure.PROTOCOL,
+            store.failedRecords().single().failure,
+        )
+    }
+
+    @Test
+    fun `typed permanent validation failure is skipped only after five retries`() = runBlocking {
+        val store = DataStoreAlayaTrackingQueueStore(InMemoryTrackingPreferencesDataStore())
+        val sender = RecordingTrackingConversation().apply {
+            failOn("e1") { GatewayValidationError("invalid tracking payload") }
+        }
+        val scheduler = RecordingRetryScheduler()
+        val tracker = AlayaTaskTracker(sender, store, scheduler)
+        store.enqueue(event("e1"))
+
+        tracker.replayPending()
+        repeat(5) { scheduler.runNext() }
+
+        assertTrue(store.pending().isEmpty())
+        assertEquals(
+            AlayaTrackingPermanentFailure.VALIDATION,
+            store.failedRecords().single().failure,
+        )
+    }
+
+    @Test
+    fun `transient disconnect remains queued beyond thirty one seconds and ready replays FIFO immediately`() = runBlocking {
+        val store = DataStoreAlayaTrackingQueueStore(InMemoryTrackingPreferencesDataStore())
+        val sender = RecoverableDisconnectTrackingConversation()
+        val scheduler = RecordingRetryScheduler()
+        val tracker = AlayaTaskTracker(sender, store, scheduler)
+        store.enqueue(event("e1"))
+        store.enqueue(event("e2"))
+
+        tracker.replayPending()
+        repeat(6) { scheduler.runNext() }
+
+        assertEquals(
+            listOf(1_000L, 2_000L, 4_000L, 8_000L, 16_000L, 16_000L, 16_000L),
+            scheduler.delaysMs,
+        )
+        assertEquals(listOf("e1", "e2"), store.pending().map { it.eventId })
+        assertTrue(store.failedRecords().isEmpty())
+
+        sender.online = true
+        tracker.replayPendingImmediately()
+
+        assertTrue(store.pending().isEmpty())
+        assertEquals(listOf("e1", "e2"), sender.successfulEventIds)
     }
 
     @Test
@@ -310,18 +366,30 @@ class AlayaTaskTrackerTest {
 }
 
 private class RecordingTrackingConversation : AlayaConversation {
-    private val failingEventIds = mutableSetOf<String>()
+    private val failures = mutableMapOf<String, () -> Throwable>()
     val sentEventIds = mutableListOf<String>()
 
-    fun failOn(eventId: String) {
-        failingEventIds += eventId
+    fun failOn(eventId: String, failure: () -> Throwable = { IllegalStateException("offline") }) {
+        failures[eventId] = failure
     }
 
     override fun send(conversationId: String, text: String): Flow<AlayaConversationEvent> = emptyFlow()
 
     override suspend fun sendTrackingPrompt(eventId: String, prompt: String) {
         sentEventIds += eventId
-        check(eventId !in failingEventIds) { "offline" }
+        failures[eventId]?.let { throw it() }
+    }
+}
+
+private class RecoverableDisconnectTrackingConversation : AlayaConversation {
+    var online = false
+    val successfulEventIds = mutableListOf<String>()
+
+    override fun send(conversationId: String, text: String): Flow<AlayaConversationEvent> = emptyFlow()
+
+    override suspend fun sendTrackingPrompt(eventId: String, prompt: String) {
+        if (!online) throw GatewayDisconnected()
+        successfulEventIds += eventId
     }
 }
 
@@ -487,14 +555,20 @@ private class SameReferenceTrackingQueueStore(
     override suspend fun recordHeadFailure(
         eventId: String,
         maxScheduledRetries: Int,
+        permanentFailure: AlayaTrackingPermanentFailure?,
     ): AlayaTrackingFailureOutcome {
         val head = events.firstOrNull()?.takeIf { it.eventId == eventId }
             ?: return AlayaTrackingFailureOutcome.NotHead
-        if (head.attempts >= maxScheduledRetries) {
+        if (permanentFailure != null && head.permanentAttempts >= maxScheduledRetries) {
             events = events.drop(1)
             return AlayaTrackingFailureOutcome.Exhausted
         }
-        events = listOf(head.copy(attempts = head.attempts + 1))
+        events = listOf(
+            head.copy(
+                attempts = (head.attempts + 1).coerceAtMost(5),
+                permanentAttempts = head.permanentAttempts + if (permanentFailure == null) 0 else 1,
+            ),
+        )
         return AlayaTrackingFailureOutcome.RetryScheduled(events.first().attempts)
     }
 }

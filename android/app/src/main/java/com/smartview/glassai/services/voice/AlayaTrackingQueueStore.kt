@@ -16,6 +16,7 @@ enum class TrackingPhase {
     STARTED,
     SUCCEEDED,
     FAILED,
+    CANCELLED,
 }
 
 data class AlayaTrackingEvent(
@@ -25,7 +26,19 @@ data class AlayaTrackingEvent(
     val phase: TrackingPhase,
     val timestampEpochMs: Long,
     val resultSummary: String,
+    val commandId: String? = null,
     val attempts: Int = 0,
+    val permanentAttempts: Int = 0,
+)
+
+enum class AlayaTrackingPermanentFailure {
+    PROTOCOL,
+    VALIDATION,
+}
+
+data class AlayaTrackingFailureRecord(
+    val event: AlayaTrackingEvent,
+    val failure: AlayaTrackingPermanentFailure,
 )
 
 interface AlayaTrackingQueueStore {
@@ -40,7 +53,10 @@ interface AlayaTrackingQueueStore {
     suspend fun recordHeadFailure(
         eventId: String,
         maxScheduledRetries: Int,
+        permanentFailure: AlayaTrackingPermanentFailure? = null,
     ): AlayaTrackingFailureOutcome
+
+    suspend fun failedRecords(): List<AlayaTrackingFailureRecord> = emptyList()
 }
 
 sealed interface AlayaTrackingFailureOutcome {
@@ -90,18 +106,33 @@ class DataStoreAlayaTrackingQueueStore(
     override suspend fun recordHeadFailure(
         eventId: String,
         maxScheduledRetries: Int,
+        permanentFailure: AlayaTrackingPermanentFailure?,
     ): AlayaTrackingFailureOutcome {
         require(maxScheduledRetries > 0) { "maxScheduledRetries must be positive" }
         var outcome: AlayaTrackingFailureOutcome = AlayaTrackingFailureOutcome.NotHead
         dataStore.edit { preferences ->
             val current = preferences.queue()
             val head = current.firstOrNull()
-            if (head?.eventId == eventId && head.attempts >= maxScheduledRetries) {
+            if (
+                head?.eventId == eventId &&
+                permanentFailure != null &&
+                head.permanentAttempts >= maxScheduledRetries
+            ) {
                 preferences[QUEUE_KEY] = AlayaTrackingQueueCodec.encode(current.drop(1))
+                val failures = preferences.failedRecords() + AlayaTrackingFailureRecord(
+                    event = head,
+                    failure = permanentFailure,
+                )
+                preferences[FAILED_RECORDS_KEY] = AlayaTrackingFailureRecordCodec.encode(
+                    failures.takeLast(MAX_FAILED_RECORDS),
+                )
                 outcome = AlayaTrackingFailureOutcome.Exhausted
             } else if (head?.eventId == eventId) {
                 val updated = current.toMutableList().apply {
-                    this[0] = head.copy(attempts = head.attempts + 1)
+                    this[0] = head.copy(
+                        attempts = (head.attempts + 1).coerceAtMost(MAX_BACKOFF_TIER),
+                        permanentAttempts = head.permanentAttempts + if (permanentFailure == null) 0 else 1,
+                    )
                 }
                 preferences[QUEUE_KEY] = AlayaTrackingQueueCodec.encode(updated)
                 outcome = AlayaTrackingFailureOutcome.RetryScheduled(updated.first().attempts)
@@ -109,6 +140,9 @@ class DataStoreAlayaTrackingQueueStore(
         }
         return outcome
     }
+
+    override suspend fun failedRecords(): List<AlayaTrackingFailureRecord> =
+        dataStore.data.first().failedRecords()
 
     private suspend fun removeHead(eventId: String): Boolean {
         var removed = false
@@ -126,10 +160,37 @@ class DataStoreAlayaTrackingQueueStore(
         .decodeOrEmpty(this[QUEUE_KEY])
         .distinctBy(AlayaTrackingEvent::eventId)
 
+    private fun Preferences.failedRecords(): List<AlayaTrackingFailureRecord> =
+        AlayaTrackingFailureRecordCodec.decodeOrEmpty(this[FAILED_RECORDS_KEY])
+
     private companion object {
         const val MAX_PENDING_EVENTS = 200
+        const val MAX_FAILED_RECORDS = 200
+        const val MAX_BACKOFF_TIER = 5
         val QUEUE_KEY = stringPreferencesKey("alaya_tracking_queue_v1")
+        val FAILED_RECORDS_KEY = stringPreferencesKey("alaya_tracking_failed_v1")
         val logger: Logger = Logger.getLogger(DataStoreAlayaTrackingQueueStore::class.java.name)
+    }
+}
+
+internal object AlayaTrackingFailureRecordCodec {
+    private val gson = Gson()
+
+    fun encode(records: List<AlayaTrackingFailureRecord>): String = gson.toJson(records)
+
+    fun decodeOrEmpty(value: String?): List<AlayaTrackingFailureRecord> {
+        if (value == null) return emptyList()
+        val array = runCatching { JsonParser.parseString(value) }.getOrNull()
+            ?.takeIf { it.isJsonArray }
+            ?: return emptyList()
+        return array.asJsonArray.mapNotNull { element ->
+            runCatching { gson.fromJson(element, AlayaTrackingFailureRecord::class.java) }
+                .getOrNull()
+                ?.takeIf { record ->
+                    record.event.eventId.isNotBlank() && record.event.sessionId.isNotBlank()
+                }
+                ?.let { record -> record.copy(event = record.event.sanitized()) }
+        }
     }
 }
 
@@ -179,18 +240,25 @@ internal fun AlayaTrackingEvent.sanitized(): AlayaTrackingEvent {
     return copy(
         resultSummary = sanitizeAlayaTrackingSummary(resultSummary),
         attempts = attempts.coerceAtLeast(0),
+        permanentAttempts = permanentAttempts.coerceAtLeast(0),
     )
 }
 
-internal fun sanitizeAlayaTrackingSummary(value: String): String = value
-    .trim()
-    .replace(RAW_MEDIA_DATA_URI, "[媒体已省略]")
-    .replace(OPENAI_SECRET, "[访问密钥已省略]")
-    .replace(GOOGLE_API_KEY, "[访问密钥已省略]")
-    .replace(BEARER_TOKEN, "[认证令牌已省略]")
-    .replace(JSON_WEB_TOKEN, "[认证令牌已省略]")
-    .replace(LONG_BASE64_VALUE, "[长内容已省略]")
-    .take(MAX_RESULT_SUMMARY_CHARACTERS)
+internal fun sanitizeAlayaTrackingSummary(
+    value: String,
+    maxCharacters: Int = MAX_RESULT_SUMMARY_CHARACTERS,
+): String {
+    require(maxCharacters > 0) { "maxCharacters must be positive" }
+    return value
+        .trim()
+        .replace(RAW_MEDIA_DATA_URI, "[媒体已省略]")
+        .replace(OPENAI_SECRET, "[访问密钥已省略]")
+        .replace(GOOGLE_API_KEY, "[访问密钥已省略]")
+        .replace(BEARER_TOKEN, "[认证令牌已省略]")
+        .replace(JSON_WEB_TOKEN, "[认证令牌已省略]")
+        .replace(LONG_BASE64_VALUE, "[长内容已省略]")
+        .take(maxCharacters)
+}
 
 private const val MAX_RESULT_SUMMARY_CHARACTERS = 200
 private val trackingQueueLogger: Logger = Logger.getLogger(DataStoreAlayaTrackingQueueStore::class.java.name)

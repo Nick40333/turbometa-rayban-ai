@@ -38,8 +38,11 @@ sealed interface PhoneCaptureEvent {
     data object WakeDetected : PhoneCaptureEvent
     data class CommandFinal(val text: String) : PhoneCaptureEvent
     data object NoSpeech : PhoneCaptureEvent
+    data object AsrUnavailable : PhoneCaptureEvent
     data object PhoneMicrophoneUnavailable : PhoneCaptureEvent
 }
+
+class PhoneAsrUnavailableException : IllegalStateException("Phone command ASR is unavailable")
 
 enum class PhoneCaptureState {
     KWS_LISTENING,
@@ -193,8 +196,13 @@ class PhoneWakeAndCommandCapture(
         if (!command.hasSpeech) {
             eventChannel.send(PhoneCaptureEvent.NoSpeech)
         } else {
-            val result = asr.transcribe(flowOf(*command.pcm.toTypedArray()), UUID.randomUUID().toString())
-            eventChannel.send(PhoneCaptureEvent.CommandFinal(result.text))
+            try {
+                val result = asr.transcribe(flowOf(*command.pcm.toTypedArray()), UUID.randomUUID().toString())
+                eventChannel.send(PhoneCaptureEvent.CommandFinal(result.text))
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                eventChannel.send(PhoneCaptureEvent.AsrUnavailable)
+            }
         }
     }
 
@@ -248,7 +256,7 @@ class CredentialRefreshingPhoneCommandAsr(
     private val transcribeWith: suspend (AlayaCredentials, Flow<ByteArray>, String) -> AsrResult,
 ) : PhoneCommandAsr {
     override suspend fun transcribe(pcm: Flow<ByteArray>, sessionId: String): AsrResult {
-        val snapshot = credentials() ?: return AsrResult("")
+        val snapshot = credentials() ?: throw PhoneAsrUnavailableException()
         return transcribeWith(snapshot, pcm, sessionId)
     }
 }

@@ -23,6 +23,10 @@ class WakeWordSettingsStateTest {
         val stopped = listening.withActualStatus(WakeWordListeningStatus.STOPPED)
         assertTrue(stopped.desiredEnabled)
         assertFalse(stopped.isActivelyListening)
+
+        val pausedForLiveAi = listening.withActualStatus(WakeWordListeningStatus.PAUSED_FOR_LIVE_AI)
+        assertTrue(pausedForLiveAi.desiredEnabled)
+        assertFalse(pausedForLiveAi.isActivelyListening)
     }
 
     @Test

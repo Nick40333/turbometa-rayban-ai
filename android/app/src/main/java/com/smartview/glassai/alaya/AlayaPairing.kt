@@ -27,11 +27,26 @@ enum class PairingFailure { EXPIRED, REJECTED, NETWORK, MALFORMED_RESPONSE, SERV
 
 class PairingException(val reason: PairingFailure) : Exception("Alaya pairing failed: $reason")
 
+enum class AlayaTransportPolicy(internal val allowPrivateCleartext: Boolean) {
+    RELEASE_SECURE(allowPrivateCleartext = false),
+    LOCAL_DEBUG(allowPrivateCleartext = true),
+}
+
 object AlayaPairingParser {
-    fun parse(raw: String): PairingTarget {
+    fun parse(
+        raw: String,
+        transportPolicy: AlayaTransportPolicy = AlayaTransportPolicy.RELEASE_SECURE,
+    ): PairingTarget {
         val url = raw.trim().toHttpUrlOrNull() ?: throw IllegalArgumentException("Invalid pairing URL")
-        require(url.scheme == "https" || (url.scheme == "http" && isPrivateCleartextHost(url.host))) {
-            "Pairing URL must use HTTPS unless it targets a private or loopback host"
+        require(
+            url.scheme == "https" ||
+                (
+                    transportPolicy.allowPrivateCleartext &&
+                        url.scheme == "http" &&
+                        isPrivateCleartextHost(url.host)
+                    )
+        ) {
+            "Pairing URL must use HTTPS; private cleartext is available only in an explicit debug policy"
         }
         val code = url.queryParameter("code")?.trim().orEmpty()
         require(code.isNotEmpty()) { "Pairing URL is missing code" }

@@ -10,6 +10,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import com.smartview.glassai.alaya.GatewayProtocolError
+import com.smartview.glassai.alaya.GatewayValidationError
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -54,6 +56,7 @@ class AlayaTaskTracker(
 ) {
     private val replayMutex = Mutex()
     private val scheduledRetryMarker = AtomicReference<ScheduledRetryMarker?>(null)
+    private val scheduledRetryJob = AtomicReference<OwnedRetryJob?>(null)
     private val nextRetryGeneration = AtomicLong()
 
     suspend fun track(event: AlayaTrackingEvent) {
@@ -69,6 +72,13 @@ class AlayaTaskTracker(
         }
     }
 
+    suspend fun replayPendingImmediately() {
+        cancelScheduledRetry()
+        replayMutex.withLock {
+            replayLocked()
+        }
+    }
+
     private suspend fun replayLocked() {
         while (true) {
             val event = queue.peek() ?: return
@@ -78,7 +88,13 @@ class AlayaTaskTracker(
                 conversation.sendTrackingPrompt(event.eventId, AlayaTaskPrompt.render(event))
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
-                when (val outcome = queue.recordHeadFailure(event.eventId, MAX_RETRY_ATTEMPTS)) {
+                when (
+                    val outcome = queue.recordHeadFailure(
+                        eventId = event.eventId,
+                        maxScheduledRetries = MAX_RETRY_ATTEMPTS,
+                        permanentFailure = error.permanentTrackingFailureOrNull(),
+                    )
+                ) {
                     is AlayaTrackingFailureOutcome.RetryScheduled -> {
                         scheduleRetry(event.eventId, outcome.attempts)
                         return
@@ -97,12 +113,14 @@ class AlayaTaskTracker(
     private suspend fun retryScheduledEvent(marker: ScheduledRetryMarker) {
         replayMutex.withLock {
             if (!scheduledRetryMarker.compareAndSet(marker, null)) return
+            clearScheduledRetryJob(marker)
             replayLocked()
         }
     }
 
     private fun retryScheduledEventCancelled(marker: ScheduledRetryMarker) {
         scheduledRetryMarker.compareAndSet(marker, null)
+        clearScheduledRetryJob(marker)
     }
 
     private suspend fun scheduleRetry(eventId: String, attempts: Int) {
@@ -112,14 +130,33 @@ class AlayaTaskTracker(
         )
         scheduledRetryMarker.set(marker)
         try {
-            retryScheduler.schedule(
+            val job = retryScheduler.schedule(
                 delayMs = RETRY_DELAYS_MS[attempts - 1],
                 operation = { retryScheduledEvent(marker) },
                 onCancelled = { retryScheduledEventCancelled(marker) },
             )
+            if (scheduledRetryMarker.get() == marker) {
+                scheduledRetryJob.set(OwnedRetryJob(marker, job))
+            } else {
+                job.cancel()
+            }
         } catch (error: Throwable) {
             scheduledRetryMarker.compareAndSet(marker, null)
             if (error is CancellationException) throw error
+        }
+    }
+
+    private fun cancelScheduledRetry() {
+        val marker = scheduledRetryMarker.getAndSet(null) ?: return
+        val owned = scheduledRetryJob.getAndUpdate { current ->
+            current?.takeUnless { it.marker == marker }
+        }
+        if (owned?.marker == marker) owned.job.cancel()
+    }
+
+    private fun clearScheduledRetryJob(marker: ScheduledRetryMarker) {
+        scheduledRetryJob.getAndUpdate { current ->
+            current?.takeUnless { it.marker == marker }
         }
     }
 
@@ -128,10 +165,27 @@ class AlayaTaskTracker(
         val generation: Long,
     )
 
+    private data class OwnedRetryJob(
+        val marker: ScheduledRetryMarker,
+        val job: Job,
+    )
+
     private companion object {
         const val MAX_RETRY_ATTEMPTS = 5
         val RETRY_DELAYS_MS = longArrayOf(1_000L, 2_000L, 4_000L, 8_000L, 16_000L)
     }
+}
+
+private fun Throwable.permanentTrackingFailureOrNull(): AlayaTrackingPermanentFailure? {
+    var current: Throwable? = this
+    while (current != null) {
+        when (current) {
+            is GatewayProtocolError -> return AlayaTrackingPermanentFailure.PROTOCOL
+            is GatewayValidationError -> return AlayaTrackingPermanentFailure.VALIDATION
+        }
+        current = current.cause
+    }
+    return null
 }
 
 object AlayaTaskPrompt {
@@ -144,6 +198,7 @@ object AlayaTaskPrompt {
             event_id=${sanitized.eventId}
             session_id=${sanitized.sessionId}
             action_id=${sanitized.actionId.name}
+            command_id=${sanitized.commandId.orEmpty()}
             phase=${sanitized.phase.name.lowercase()}
             timestamp_epoch_ms=${sanitized.timestampEpochMs}
             result_summary=${sanitized.resultSummary}

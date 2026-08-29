@@ -14,11 +14,16 @@ import com.smartview.glassai.models.ConversationRecord
 import com.smartview.glassai.models.MessageRole
 import com.smartview.glassai.services.GeminiLiveService
 import com.smartview.glassai.services.OmniRealtimeService
+import com.smartview.glassai.services.wakeword.ApplicationVoiceAudioOwnershipController
+import com.smartview.glassai.services.wakeword.LiveAiMicrophoneProvider
+import com.smartview.glassai.services.wakeword.LiveAiMicrophoneRoute
 import com.smartview.glassai.utils.APIKeyManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
@@ -42,6 +47,21 @@ class OmniRealtimeViewModel(application: Application) : AndroidViewModel(applica
     // Services
     private var omniService: OmniRealtimeService? = null
     private var geminiService: GeminiLiveService? = null
+    private val liveAiMicrophoneRoute = LiveAiMicrophoneRoute(
+        ownership = ApplicationVoiceAudioOwnershipController.instance,
+        startRecorder = { provider ->
+            when (provider) {
+                LiveAiMicrophoneProvider.OMNI -> omniService?.startRecording()
+                LiveAiMicrophoneProvider.GEMINI -> geminiService?.startRecording()
+            }
+        },
+        stopRecorder = { provider ->
+            when (provider) {
+                LiveAiMicrophoneProvider.OMNI -> omniService?.stopRecording()
+                LiveAiMicrophoneProvider.GEMINI -> geminiService?.stopRecording()
+            }
+        },
+    )
 
     // Current provider
     private val _currentProvider = MutableStateFlow(providerManager.liveAIProvider.value)
@@ -99,7 +119,7 @@ class OmniRealtimeViewModel(application: Application) : AndroidViewModel(applica
                     Log.d(TAG, "Live AI provider changed to: ${provider.displayName}")
                     // Refresh service if connected
                     if (_isConnected.value) {
-                        disconnect()
+                        disconnectNow()
                     }
                     initializeService()
                 }
@@ -294,15 +314,20 @@ class OmniRealtimeViewModel(application: Application) : AndroidViewModel(applica
 
     fun disconnect() {
         viewModelScope.launch {
-            saveCurrentConversation()
-            omniService?.disconnect()
-            geminiService?.disconnect()
-            _viewState.value = ViewState.Idle
-            _isConnected.value = false
-            _messages.value = emptyList()
-            _currentTranscript.value = ""
-            _userTranscript.value = ""
+            disconnectNow()
         }
+    }
+
+    private suspend fun disconnectNow() {
+        liveAiMicrophoneRoute.stop()
+        saveCurrentConversation()
+        omniService?.disconnect()
+        geminiService?.disconnect()
+        _viewState.value = ViewState.Idle
+        _isConnected.value = false
+        _messages.value = emptyList()
+        _currentTranscript.value = ""
+        _userTranscript.value = ""
     }
 
     fun startRecording() {
@@ -319,20 +344,23 @@ class OmniRealtimeViewModel(application: Application) : AndroidViewModel(applica
             }
         }
 
-        when (_currentProvider.value) {
-            LiveAIProvider.ALIBABA -> omniService?.startRecording()
-            LiveAIProvider.GOOGLE -> geminiService?.startRecording()
+        val microphoneProvider = when (_currentProvider.value) {
+            LiveAIProvider.ALIBABA -> LiveAiMicrophoneProvider.OMNI
+            LiveAIProvider.GOOGLE -> LiveAiMicrophoneProvider.GEMINI
         }
-        _viewState.value = ViewState.Recording
+        viewModelScope.launch {
+            if (liveAiMicrophoneRoute.start(microphoneProvider)) {
+                _viewState.value = ViewState.Recording
+            }
+        }
     }
 
     fun stopRecording() {
-        when (_currentProvider.value) {
-            LiveAIProvider.ALIBABA -> omniService?.stopRecording()
-            LiveAIProvider.GOOGLE -> geminiService?.stopRecording()
-        }
-        if (_viewState.value == ViewState.Recording) {
-            _viewState.value = ViewState.Processing
+        viewModelScope.launch {
+            liveAiMicrophoneRoute.stop()
+            if (_viewState.value == ViewState.Recording) {
+                _viewState.value = ViewState.Processing
+            }
         }
     }
 
@@ -411,16 +439,23 @@ class OmniRealtimeViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun refreshService() {
-        disconnect()
-        omniService = null
-        geminiService = null
-        initializeService()
+        viewModelScope.launch {
+            disconnectNow()
+            omniService = null
+            geminiService = null
+            initializeService()
+        }
     }
 
     override fun onCleared() {
-        super.onCleared()
+        runBlocking {
+            withTimeoutOrNull(1_500L) {
+                liveAiMicrophoneRoute.stop()
+            }
+        }
         saveCurrentConversation()
         omniService?.disconnect()
         geminiService?.disconnect()
+        super.onCleared()
     }
 }

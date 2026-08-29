@@ -20,6 +20,7 @@ class WakeWordCopyContractTest {
             "app/src/main/java/com/smartview/glassai/services/WakeWordService.kt",
         ).readText()
         val englishEnabledDescription = enabledDescription(englishStrings)
+        val chineseEnabledDescription = enabledDescription(chineseStrings)
 
         listOf(englishStrings, chineseStrings).forEach { strings ->
             val enabledDescription = enabledDescription(strings)
@@ -31,9 +32,14 @@ class WakeWordCopyContractTest {
         }
 
         assertEquals(
-            """Say \"小乐\" to trigger Quick Vision""",
+            """Say \"小乐\" to start the voice assistant""",
             englishEnabledDescription,
         )
+        assertEquals("说“小乐”唤醒语音助手", chineseEnabledDescription)
+        assertFalse(chineseStrings.contains("说“小乐”触发快速识图"))
+        assertFalse(readme.contains("说出 **小乐** 即可启动快速识图"))
+        assertTrue(readme.contains("小乐 wakes the voice assistant"))
+        assertTrue(readme.contains("小乐会唤醒语音助手"))
         assertEquals(listOf("x iǎo l è @XIAO_LE"), keywords)
         assertTrue(readme.contains("小乐"))
         assertFalse(readme.contains("Lake"))

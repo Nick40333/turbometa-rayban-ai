@@ -28,18 +28,32 @@ class AlayaPairingTest {
         assertEquals("abc123", target.code)
     }
 
-    @Test fun `accepts cleartext private lan only`() {
-        assertEquals(
-            "http://192.168.1.20:3377/",
-            AlayaPairingParser.parse("http://192.168.1.20:3377/pair?code=abc").gatewayHttpBase.toString(),
-        )
-        assertFails { AlayaPairingParser.parse("http://8.8.8.8/pair?code=abc") }
+    @Test fun `release policy rejects cleartext private lan`() {
+        assertFails { AlayaPairingParser.parse("http://192.168.1.20:3377/pair?code=abc") }
+        assertFails { AlayaPairingParser.parse("http://127.0.0.1:3377/pair?code=abc") }
     }
 
-    @Test fun `accepts loopback and all private ipv4 ranges`() {
+    @Test fun `explicit debug policy accepts cleartext private lan only`() {
+        assertEquals(
+            "http://192.168.1.20:3377/",
+            AlayaPairingParser.parse(
+                "http://192.168.1.20:3377/pair?code=abc",
+                AlayaTransportPolicy.LOCAL_DEBUG,
+            ).gatewayHttpBase.toString(),
+        )
+        assertFails {
+            AlayaPairingParser.parse("http://8.8.8.8/pair?code=abc", AlayaTransportPolicy.LOCAL_DEBUG)
+        }
+    }
+
+    @Test fun `debug policy accepts loopback and all private ipv4 ranges`() {
         listOf("localhost", "127.2.3.4", "10.1.2.3", "172.16.0.1", "172.31.255.254", "192.168.2.3")
-            .forEach { host -> AlayaPairingParser.parse("http://$host/pair?code=x") }
-        assertFails { AlayaPairingParser.parse("http://172.32.0.1/pair?code=x") }
+            .forEach { host ->
+                AlayaPairingParser.parse("http://$host/pair?code=x", AlayaTransportPolicy.LOCAL_DEBUG)
+            }
+        assertFails {
+            AlayaPairingParser.parse("http://172.32.0.1/pair?code=x", AlayaTransportPolicy.LOCAL_DEBUG)
+        }
     }
 
     @Test fun `rejects missing code and unsupported scheme`() {

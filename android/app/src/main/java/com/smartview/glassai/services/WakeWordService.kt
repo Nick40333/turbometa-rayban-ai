@@ -36,6 +36,7 @@ import com.smartview.glassai.services.tts.TtsCoordinator
 import com.smartview.glassai.services.tts.TtsEngineCandidate
 import com.smartview.glassai.services.tts.TtsEngineSelector
 import com.smartview.glassai.services.voice.AlayaConversationClient
+import com.smartview.glassai.services.voice.ApplicationVoiceActionOutcomeBus
 import com.smartview.glassai.services.voice.AlayaTaskTracker
 import com.smartview.glassai.services.voice.CoroutineAlayaTrackingRetryScheduler
 import com.smartview.glassai.services.voice.CredentialRefreshingVoiceSessionGateway
@@ -48,6 +49,8 @@ import com.smartview.glassai.services.voice.VoiceSessionCapture
 import com.smartview.glassai.services.voice.VoiceSessionGate
 import com.smartview.glassai.services.voice.VoiceSessionRuntime
 import com.smartview.glassai.services.voice.VoiceSessionTracker
+import com.smartview.glassai.services.voice.VoiceSessionNotificationPresenter
+import com.smartview.glassai.services.wakeword.ApplicationVoiceAudioOwnershipController
 import com.smartview.glassai.services.wakeword.SherpaWakeWordEngine
 import com.smartview.glassai.services.wakeword.DetachedVoicePipeline
 import com.smartview.glassai.services.wakeword.VoicePipelineLifecycle
@@ -58,6 +61,7 @@ import com.smartview.glassai.services.wakeword.WakeWordEngine
 import com.smartview.glassai.services.wakeword.WakeWordGate
 import com.smartview.glassai.services.wakeword.WakeWordGateDecision
 import com.smartview.glassai.services.wakeword.WakeWordListeningStatus
+import com.smartview.glassai.services.wakeword.WakeAudioRoute
 import com.smartview.glassai.services.wakeword.WAKE_WORD_ENABLED_KEY
 import com.smartview.glassai.services.wakeword.WAKE_WORD_PREFS_NAME
 import com.smartview.glassai.services.wakeword.WAKE_WORD_STATUS_KEY
@@ -138,6 +142,52 @@ class WakeWordService : Service() {
     private val gate = WakeWordGate(DEBOUNCE_MS)
     private val lifecycleLock = Any()
     private val pipelineLifecycle = sharedPipelineLifecycle
+    private val wakeAudioRoute = object : WakeAudioRoute {
+        override suspend fun pauseForLiveAi() {
+            startGeneration.incrementAndGet()
+            if (::voiceRuntime.isInitialized) {
+                voiceRuntime.releaseAudioForLiveAi()
+            }
+            pipelineLifecycle.stop {
+                detachVoicePipeline(includeServiceJobs = false)
+            }
+            if (!destroyed.get()) {
+                publishListeningStatus(WakeWordListeningStatus.PAUSED_FOR_LIVE_AI)
+            }
+        }
+
+        override suspend fun resumeAfterLiveAiIfEnabled() {
+            if (destroyed.get()) return
+            val enabled = getSharedPreferences(WAKE_WORD_PREFS_NAME, MODE_PRIVATE)
+                .getBoolean(WAKE_WORD_ENABLED_KEY, false)
+            if (!enabled) {
+                publishListeningStatus(WakeWordListeningStatus.STOPPED)
+                return
+            }
+
+            val generation = startGeneration.incrementAndGet()
+            publishListeningStatus(WakeWordListeningStatus.STARTING)
+            val start = pipelineLifecycle.start {
+                !destroyed.get() &&
+                    startGeneration.get() == generation &&
+                    !ApplicationVoiceAudioOwnershipController.instance.isLiveAiActive &&
+                    startWakeWordDetection()
+            }
+            serviceScope.launch {
+                val started = runCatching { start.await() }.getOrDefault(false)
+                if (!destroyed.get() && startGeneration.get() == generation) {
+                    publishListeningStatus(
+                        if (started) WakeWordListeningStatus.LISTENING
+                        else if (ApplicationVoiceAudioOwnershipController.instance.isLiveAiActive) {
+                            WakeWordListeningStatus.PAUSED_FOR_LIVE_AI
+                        } else {
+                            WakeWordListeningStatus.STOPPED
+                        },
+                    )
+                }
+            }
+        }
+    }
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
     private val teardownJob = SupervisorJob()
@@ -178,12 +228,14 @@ class WakeWordService : Service() {
     private lateinit var alayaGateway: AlayaGatewayClient
     private lateinit var ttsCoordinator: TtsCoordinator
     private lateinit var voiceRuntime: VoiceSessionRuntime
+    private lateinit var sessionNotificationPresenter: VoiceSessionNotificationPresenter
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        ApplicationVoiceAudioOwnershipController.instance.registerWakeRoute(wakeAudioRoute)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -201,9 +253,17 @@ class WakeWordService : Service() {
         val generation = startGeneration.incrementAndGet()
         try {
             if (!::voiceRuntime.isInitialized) initializeVoiceRuntime()
+            if (ApplicationVoiceAudioOwnershipController.instance.isLiveAiActive) {
+                publishListeningStatus(WakeWordListeningStatus.PAUSED_FOR_LIVE_AI)
+                return START_STICKY
+            }
             publishListeningStatus(WakeWordListeningStatus.STARTING)
             val start = pipelineLifecycle.start {
-                if (destroyed.get() || startGeneration.get() != generation) {
+                if (
+                    destroyed.get() ||
+                    startGeneration.get() != generation ||
+                    ApplicationVoiceAudioOwnershipController.instance.isLiveAiActive
+                ) {
                     false
                 } else {
                     startWakeWordDetection()
@@ -215,6 +275,8 @@ class WakeWordService : Service() {
                     if (destroyed.get() || startGeneration.get() != generation) return@withContext
                     if (started) {
                         publishListeningStatus(WakeWordListeningStatus.LISTENING)
+                    } else if (ApplicationVoiceAudioOwnershipController.instance.isLiveAiActive) {
+                        publishListeningStatus(WakeWordListeningStatus.PAUSED_FOR_LIVE_AI)
                     } else {
                         publishListeningStatus(WakeWordListeningStatus.STOPPED)
                         if (stopSelfResult(startId)) stopForeground(STOP_FOREGROUND_REMOVE)
@@ -234,6 +296,7 @@ class WakeWordService : Service() {
     override fun onDestroy() {
         destroyed.set(true)
         startGeneration.incrementAndGet()
+        ApplicationVoiceAudioOwnershipController.instance.unregisterWakeRoute(wakeAudioRoute)
         teardownJob.cancel()
         try {
             val stopResult = runCatching {
@@ -258,6 +321,10 @@ class WakeWordService : Service() {
         connectionStore = EncryptedAlayaConnectionStore(this)
         alayaGateway = AlayaGatewayClient(httpClient)
         val conversation = AlayaConversationClient(alayaGateway)
+        sessionNotificationPresenter = VoiceSessionNotificationPresenter(
+            nowMs = SystemClock::elapsedRealtime,
+            publish = ::updateSessionNotification,
+        )
         val tracker = AlayaTaskTracker(
             conversation = conversation,
             queue = DataStoreAlayaTrackingQueueStore(this),
@@ -297,10 +364,14 @@ class WakeWordService : Service() {
             override suspend fun replayPending() {
                 tracker.replayPending()
             }
+
+            override suspend fun replayPendingImmediately() {
+                tracker.replayPendingImmediately()
+            }
         }
         val sharedDispatcher = VoiceActionDispatcher.getInstance(applicationContext)
         val dispatcherPort = VoiceSessionActionDispatcher { action, sessionId ->
-            sharedDispatcher.dispatch(action, sessionId)
+            sharedDispatcher.dispatchWithReceipt(action, sessionId)
         }
         val gatewayPort = CredentialRefreshingVoiceSessionGateway(
             credentials = connectionStore::credentials,
@@ -324,6 +395,8 @@ class WakeWordService : Service() {
             capture = capturePort,
             tts = ttsPort,
             gate = VoiceSessionGate { gate.release() },
+            actionOutcomes = ApplicationVoiceActionOutcomeBus,
+            display = sessionNotificationPresenter,
         )
         voiceRuntime.start()
         gatewayStateJob = serviceScope.launch {
@@ -427,6 +500,7 @@ class WakeWordService : Service() {
                 }
                 is PhoneCaptureEvent.CommandFinal -> voiceRuntime.onCommand(event.text)
                 PhoneCaptureEvent.NoSpeech -> voiceRuntime.onNoSpeech()
+                PhoneCaptureEvent.AsrUnavailable -> voiceRuntime.onAsrUnavailable()
                 PhoneCaptureEvent.PhoneMicrophoneUnavailable -> {
                     Log.e(TAG, "Phone microphone unavailable")
                     publishListeningStatus(WakeWordListeningStatus.STOPPED)
@@ -537,7 +611,18 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun createNotification(): Notification {
+    private fun updateSessionNotification(text: String?) {
+        Handler(Looper.getMainLooper()).post {
+            if (!destroyed.get()) {
+                getSystemService(NotificationManager::class.java).notify(
+                    NOTIFICATION_ID,
+                    createNotification(text),
+                )
+            }
+        }
+    }
+
+    private fun createNotification(sessionText: String? = null): Notification {
         val contentIntent = PendingIntent.getActivity(
             this,
             0,
@@ -552,11 +637,13 @@ class WakeWordService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Voice Assistant Active")
-            .setContentText("Listening for 小乐")
+            .setContentTitle(getString(R.string.wakeword_notification_title))
+            .setContentText(
+                sessionText ?: getString(R.string.wakeword_notification_listening),
+            )
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(contentIntent)
-            .addAction(android.R.drawable.ic_media_pause, "Stop", stopIntent)
+            .addAction(android.R.drawable.ic_media_pause, getString(R.string.wakeword_notification_stop), stopIntent)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()

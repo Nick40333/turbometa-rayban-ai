@@ -28,6 +28,9 @@
     <string name="voice_action_ready_title">Voice shortcut ready</string>
     <string name="voice_action_ready_message">Tap to open the requested feature</string>
     <string name="voice_action_notification_permission_denied">Notifications are off. Voice shortcuts will stay pending until you return to the app.</string>
+    <string name="wakeword_notification_title">Voice assistant active</string>
+    <string name="wakeword_notification_listening">Listening for 小乐</string>
+    <string name="wakeword_notification_stop">Stop</string>
     <string name="word_learn_title">WordLearn</string>
     <string name="word_learn_coming_soon">Word learning is coming soon</string>
 
@@ -51,7 +54,7 @@
     <string name="feature_liveai_title">Live AI</string>
     <string name="feature_liveai_subtitle">Real-time AI Conversation</string>
     <string name="feature_quickvision_title">Quick Vision</string>
-    <string name="feature_quickvision_subtitle">Say \"小乐\" to trigger Quick Vision</string>
+    <string name="feature_quickvision_subtitle">Ask the voice assistant to analyze what you see</string>
     <string name="feature_translate_title">Real-time Translation</string>
     <string name="feature_translate_subtitle">Coming Soon</string>
     <string name="feature_leaneat_title">LeanEat</string>
@@ -323,9 +326,10 @@
     <string name="wakeword_detection">Wake Word Detection</string>
     <string name="wakeword_enabled">Wake Word Enabled</string>
     <string name="wakeword_disabled">Wake Word Disabled</string>
-    <string name="wakeword_enabled_desc">Say \"小乐\" to trigger Quick Vision</string>
+    <string name="wakeword_enabled_desc">Say \"小乐\" to start the voice assistant</string>
     <string name="wakeword_disabled_desc">Wake word detection is off</string>
     <string name="wakeword_starting_desc">Starting wake word listening…</string>
+    <string name="wakeword_paused_live_ai_desc">Paused while Live AI is using the microphone</string>
     <string name="wakeword_unavailable_desc">Wake word detection is enabled but not currently listening</string>
     <string name="background_running">Background Running</string>
     <string name="background_running_desc">Allow app to run in background</string>
