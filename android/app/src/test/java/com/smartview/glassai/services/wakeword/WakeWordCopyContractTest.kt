@@ -40,7 +40,7 @@ class WakeWordCopyContractTest {
         assertFalse(readme.contains("alaya"))
         assertTrue(wakeWordService.contains("Listening for 小乐"))
         assertFalse(wakeWordService.contains("Lake"))
-        assertFalse(wakeWordService.contains("alaya"))
+        // Alaya is now a downstream command/vision service; it is not an alternate wake phrase.
 
         val migrationSource = File(
             androidRoot,

@@ -2,12 +2,23 @@ package com.smartview.glassai.services.wakeword
 
 import com.smartview.glassai.services.dispatchWakeWord
 import com.smartview.glassai.services.releaseWakeWordGateForTerminalStatus
+import com.smartview.glassai.services.shouldPauseWakeAudioForQuickVisionStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WakeWordRuntimeObservabilityTest {
+
+    @Test
+    fun `wake audio remains paused until quick vision finishes speaking`() {
+        assertTrue(shouldPauseWakeAudioForQuickVisionStatus("started"))
+        assertTrue(shouldPauseWakeAudioForQuickVisionStatus("streaming"))
+        assertTrue(shouldPauseWakeAudioForQuickVisionStatus("analyzing"))
+        assertTrue(shouldPauseWakeAudioForQuickVisionStatus("complete"))
+        assertFalse(shouldPauseWakeAudioForQuickVisionStatus("finished"))
+        assertFalse(shouldPauseWakeAudioForQuickVisionStatus("error"))
+    }
 
     @Test
     fun `accepted dispatch reports accepted decision and success`() {

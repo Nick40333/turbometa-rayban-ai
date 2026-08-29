@@ -31,6 +31,14 @@ import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.selectors.AutoDeviceSelector
 import com.smartview.glassai.MainActivity
 import com.smartview.glassai.R
+import com.smartview.glassai.alaya.AlayaConnectionState
+import com.smartview.glassai.alaya.AlayaGatewayClient
+import com.smartview.glassai.alaya.AlayaVisionOrchestrator
+import com.smartview.glassai.alaya.AndroidBitmapImageEncoder
+import com.smartview.glassai.alaya.EncryptedAlayaConnectionStore
+import com.smartview.glassai.alaya.GatewayAlayaVisionPort
+import com.smartview.glassai.alaya.TurboMetaFallbackVisionAdapter
+import com.smartview.glassai.alaya.VisionTierRouter
 import com.smartview.glassai.data.QuickVisionStorage
 import com.smartview.glassai.managers.APIProviderManager
 import com.smartview.glassai.managers.QuickVisionModeManager
@@ -53,6 +61,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import kotlin.coroutines.resume
@@ -82,6 +91,7 @@ class QuickVisionService : Service() {
         const val EXTRA_RESULT = "analysis_result"
         const val EXTRA_ERROR = "analysis_error"
         const val EXTRA_STATUS = "status"
+        const val EXTRA_UTTERANCE = "utterance"
     }
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -92,6 +102,9 @@ class QuickVisionService : Service() {
     private lateinit var visionService: VisionAPIService
     private lateinit var quickVisionStorage: QuickVisionStorage
     private lateinit var modeManager: QuickVisionModeManager
+    private lateinit var alayaStore: EncryptedAlayaConnectionStore
+    private lateinit var alayaGateway: AlayaGatewayClient
+    private lateinit var analysisCoordinator: QuickVisionAnalysisCoordinator<Bitmap>
     private val mainHandler = Handler(Looper.getMainLooper())
     private var systemLocale: Locale = Locale.getDefault()  // 系统语言，用于状态提示
     private var outputLocale: Locale = Locale.US  // 输出语言，用于AI回复
@@ -115,6 +128,19 @@ class QuickVisionService : Service() {
         visionService = VisionAPIService(apiKeyManager, providerManager, this)
         quickVisionStorage = QuickVisionStorage.getInstance(this)
         modeManager = QuickVisionModeManager.getInstance(this)
+        alayaStore = EncryptedAlayaConnectionStore(this)
+        alayaGateway = AlayaGatewayClient(OkHttpClient())
+        val alayaPort = GatewayAlayaVisionPort(alayaGateway)
+        val orchestrator = AlayaVisionOrchestrator(
+            VisionTierRouter(),
+            alayaStore,
+            alayaPort,
+            TurboMetaFallbackVisionAdapter(visionService),
+            AndroidBitmapImageEncoder(),
+        )
+        analysisCoordinator = QuickVisionAnalysisCoordinator(
+            AlayaOrchestratorQuickVisionAnalyzer(orchestrator),
+        ) { providerManager.selectedModel.value }
 
         systemLocale = Locale.getDefault()
         outputLocale = outputLocaleFor(apiKeyManager.getOutputLanguage())
@@ -128,9 +154,9 @@ class QuickVisionService : Service() {
         broadcastStatus("started")
 
         when (intent?.action) {
-            ACTION_CAPTURE_AND_ANALYZE -> captureAndAnalyze()
+            ACTION_CAPTURE_AND_ANALYZE -> captureAndAnalyze(intent.getStringExtra(EXTRA_UTTERANCE))
             ACTION_STOP -> stopService()
-            else -> captureAndAnalyze()
+            else -> captureAndAnalyze(intent?.getStringExtra(EXTRA_UTTERANCE))
         }
 
         return START_NOT_STICKY
@@ -158,7 +184,7 @@ class QuickVisionService : Service() {
         capturedFrame = null
     }
 
-    private fun captureAndAnalyze() {
+    private fun captureAndAnalyze(intentUtterance: String?) {
         Log.d(TAG, "captureAndAnalyze called")
 
         scope.launch {
@@ -235,36 +261,21 @@ class QuickVisionService : Service() {
                     updateNotification(getLocalizedString("analyzing"))
 
                     val language = apiKeyManager.getOutputLanguage()
-                    val result = visionService.quickVision(image, language)
+                    ensureAlayaConnected()
+                    val utterance = intentUtterance?.takeIf(String::isNotBlank) ?: "看看这是什么"
+                    val analysis = analysisCoordinator.analyze(image, utterance, language)
+                    Log.d(TAG, "Analysis completed with model=${analysis.modelLabel}")
 
-                    result.fold(
-                        onSuccess = { description ->
-                            Log.d(TAG, "Analysis result: $description")
-
-                            // Save record with thumbnail
-                            val prompt = modeManager.getPrompt()
-                            val currentMode = modeManager.currentMode.value
-                            val visionModel = providerManager.selectedModel.value
-                            quickVisionStorage.saveRecord(
-                                bitmap = image,
-                                prompt = prompt,
-                                result = description,
-                                mode = currentMode,
-                                visionModel = visionModel
-                            )
-                            Log.d(TAG, "Record saved with thumbnail")
-
-                            broadcastResult(description)
-                            broadcastStatus("complete")
-                            speakAndWait(description, useOutputLocale = true)  // AI回复使用输出语言
-                        },
-                        onFailure = { error ->
-                            Log.e(TAG, "Analysis failed: ${error.message}")
-                            speakAndWait(getLocalizedString("analysis_failed"))
-                            broadcastError(error.message ?: "Unknown error")
-                            broadcastStatus("error")
-                        }
+                    quickVisionStorage.saveRecord(
+                        bitmap = image,
+                        prompt = utterance,
+                        result = analysis.resultText,
+                        mode = modeManager.currentMode.value,
+                        visionModel = analysis.modelLabel,
                     )
+                    broadcastResult(analysis.resultText)
+                    broadcastStatus("complete")
+                    speakAndWait(analysis.spokenText, useOutputLocale = true)
                 } else {
                     Log.e(TAG, "No frame captured")
                     speakAndWait(getLocalizedString("no_image"))
@@ -281,6 +292,15 @@ class QuickVisionService : Service() {
                 finishService()
             }
         }
+    }
+
+    private suspend fun ensureAlayaConnected() {
+        if (alayaGateway.state.value == AlayaConnectionState.READY) return
+        val credentials = alayaStore.credentials() ?: return
+        val localDeviceId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+            ?: "turbometa-android"
+        runCatching { alayaGateway.connect(credentials, localDeviceId) }
+            .onFailure { Log.w(TAG, "Alaya Gateway unavailable; provider fallback will be used") }
     }
 
     private fun convertVideoFrameToBitmap(videoFrame: VideoFrame): Bitmap? {
