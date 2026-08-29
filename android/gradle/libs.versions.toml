@@ -1,6 +1,7 @@
 [versions]
 junit = "4.13.2"
 androidxTest = "1.6.2"
+androidxTestCore = "1.6.1"
 androidxTestExtJunit = "1.2.1"
 agp = "8.6.0"
 kotlin = "2.0.0"
@@ -25,6 +26,7 @@ rtmpClient = "2.2.6"
 [libraries]
 junit = { module = "junit:junit", version.ref = "junit" }
 androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidxTest" }
+androidx-test-core = { group = "androidx.test", name = "core", version.ref = "androidxTestCore" }
 androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxTestExtJunit" }
 # Meta Wearables DAT SDK
 mwdat-core = { group = "com.meta.wearable", name = "mwdat-core", version.ref = "mwdat" }
