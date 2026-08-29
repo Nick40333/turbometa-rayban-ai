@@ -87,6 +87,12 @@ class AlayaGatewayClient(
         }
     }
 
+    suspend fun reconnect(): GatewayHello {
+        val savedCredentials = credentials ?: throw GatewayDisconnected()
+        val savedDeviceId = localDeviceId ?: throw GatewayDisconnected()
+        return connect(savedCredentials, savedDeviceId)
+    }
+
     suspend fun request(method: String, params: Any, timeoutMs: Long): JsonElement {
         check(_state.value == AlayaConnectionState.READY) { "Alaya Gateway is not ready" }
         val id = ids.incrementAndGet()

@@ -92,6 +92,9 @@ class AlayaGatewayClientTest {
             when (frame["method"]?.asString) {
                 "connect" -> hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
                 "chat.send" -> {
+                    assertEquals(setOf("conversationId", "text"), frame["params"].asJsonObject.keySet())
+                    assertEquals("c1", frame["params"].asJsonObject["conversationId"].asString)
+                    assertEquals("look", frame["params"].asJsonObject["text"].asString)
                     ws.send("""{"type":"event","event":"chat","payload":{"type":"text_delta","conversationId":"c1","text":"前面有一张"}}""")
                     ws.send("""{"type":"event","event":"chat","payload":{"type":"text_delta","conversationId":"c1","text":"桌子"}}""")
                     ws.send("""{"type":"event","event":"chat","payload":{"type":"done","conversationId":"c1"}}""")
@@ -105,7 +108,7 @@ class AlayaGatewayClientTest {
             val events = async(start = CoroutineStart.UNDISPATCHED) {
                 client.chatEvents("c1").take(3).toList()
             }
-            client.request("chat.send", mapOf("text" to "look"), 2_000)
+            client.request("chat.send", mapOf("conversationId" to "c1", "text" to "look"), 2_000)
             val result = events.await()
             assertEquals("前面有一张桌子", result.filterIsInstance<AlayaChatEvent.TextDelta>().joinToString("") { it.text })
             assertTrue(result.last() is AlayaChatEvent.Done)
