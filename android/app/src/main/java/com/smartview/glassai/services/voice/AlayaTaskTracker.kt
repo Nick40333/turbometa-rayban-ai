@@ -3,39 +3,44 @@ package com.smartview.glassai.services.voice
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 fun interface AlayaTrackingRetryScheduler {
     fun schedule(
         delayMs: Long,
         operation: suspend () -> Unit,
-        onCancelled: suspend () -> Unit,
-    )
+        onCancelled: () -> Unit,
+    ): Job
 }
 
 class CoroutineAlayaTrackingRetryScheduler(
     private val scope: CoroutineScope,
 ) : AlayaTrackingRetryScheduler {
+    @OptIn(InternalCoroutinesApi::class)
     override fun schedule(
         delayMs: Long,
         operation: suspend () -> Unit,
-        onCancelled: suspend () -> Unit,
-    ) {
-        scope.launch {
-            try {
-                delay(delayMs)
-                operation()
-            } catch (error: CancellationException) {
-                withContext(NonCancellable) { onCancelled() }
-                throw error
+        onCancelled: () -> Unit,
+    ): Job {
+        val cancellationNotified = AtomicBoolean()
+        val job = scope.launch {
+            delay(delayMs)
+            operation()
+        }
+        job.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+            if ((cause != null || job.isCancelled) && cancellationNotified.compareAndSet(false, true)) {
+                onCancelled()
             }
         }
+        return job
     }
 }
 
@@ -47,7 +52,7 @@ class AlayaTaskTracker(
     ),
 ) {
     private val replayMutex = Mutex()
-    private var scheduledRetryEventId: String? = null
+    private val scheduledRetryEventId = AtomicReference<String?>(null)
 
     suspend fun track(event: AlayaTrackingEvent) {
         replayMutex.withLock {
@@ -65,10 +70,10 @@ class AlayaTaskTracker(
     private suspend fun replayLocked() {
         while (true) {
             val event = queue.peek() ?: run {
-                scheduledRetryEventId = null
+                scheduledRetryEventId.set(null)
                 return
             }
-            if (scheduledRetryEventId == event.eventId) return
+            if (scheduledRetryEventId.get() == event.eventId) return
 
             try {
                 conversation.sendTrackingPrompt(event.eventId, AlayaTaskPrompt.render(event))
@@ -80,7 +85,7 @@ class AlayaTaskTracker(
                         return
                     }
                     AlayaTrackingFailureOutcome.Exhausted -> {
-                        scheduledRetryEventId = null
+                        scheduledRetryEventId.compareAndSet(event.eventId, null)
                         continue
                     }
                     AlayaTrackingFailureOutcome.NotHead -> return
@@ -93,22 +98,18 @@ class AlayaTaskTracker(
 
     private suspend fun retryScheduledEvent(eventId: String) {
         replayMutex.withLock {
-            if (scheduledRetryEventId != eventId) return
-            scheduledRetryEventId = null
+            if (scheduledRetryEventId.get() != eventId) return
+            scheduledRetryEventId.compareAndSet(eventId, null)
             replayLocked()
         }
     }
 
-    private suspend fun retryScheduledEventCancelled(eventId: String) {
-        replayMutex.withLock {
-            if (scheduledRetryEventId == eventId) {
-                scheduledRetryEventId = null
-            }
-        }
+    private fun retryScheduledEventCancelled(eventId: String) {
+        scheduledRetryEventId.compareAndSet(eventId, null)
     }
 
     private suspend fun scheduleRetry(eventId: String, attempts: Int) {
-        scheduledRetryEventId = eventId
+        scheduledRetryEventId.set(eventId)
         try {
             retryScheduler.schedule(
                 delayMs = RETRY_DELAYS_MS[attempts - 1],
@@ -116,7 +117,7 @@ class AlayaTaskTracker(
                 onCancelled = { retryScheduledEventCancelled(eventId) },
             )
         } catch (error: Throwable) {
-            scheduledRetryEventId = null
+            scheduledRetryEventId.compareAndSet(eventId, null)
             if (error is CancellationException) throw error
         }
     }

@@ -4,7 +4,13 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.emptyPreferences
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,10 +20,13 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 
 class AlayaTaskTrackerTest {
     @Test
@@ -154,6 +163,77 @@ class AlayaTaskTrackerTest {
     }
 
     @Test
+    fun `real scheduler with pre cancelled scope clears retry state so replay can continue`() = runBlocking {
+        val parentJob = SupervisorJob().also { it.cancel() }
+        val store = DataStoreAlayaTrackingQueueStore(InMemoryTrackingPreferencesDataStore())
+        val sender = FailOnceTrackingConversation()
+        val tracker = AlayaTaskTracker(
+            sender,
+            store,
+            CoroutineAlayaTrackingRetryScheduler(CoroutineScope(parentJob + Dispatchers.Default)),
+        )
+        store.enqueue(event("e1"))
+
+        tracker.replayPending()
+        tracker.replayPending()
+
+        assertEquals(listOf("e1", "e1"), sender.sentEventIds)
+        assertTrue(store.pending().isEmpty())
+    }
+
+    @Test
+    fun `real scheduler cancellation before dispatched body starts clears retry state so replay can continue`() = runBlocking {
+        val parentJob = SupervisorJob()
+        val dispatcher = QueuedCoroutineDispatcher()
+        val store = DataStoreAlayaTrackingQueueStore(InMemoryTrackingPreferencesDataStore())
+        val sender = FailOnceTrackingConversation()
+        val tracker = AlayaTaskTracker(
+            sender,
+            store,
+            CoroutineAlayaTrackingRetryScheduler(CoroutineScope(parentJob + dispatcher)),
+        )
+        store.enqueue(event("e1"))
+
+        tracker.replayPending()
+        parentJob.cancel()
+        tracker.replayPending()
+
+        assertEquals(listOf("e1", "e1"), sender.sentEventIds)
+        assertTrue(store.pending().isEmpty())
+    }
+
+    @Test
+    fun `real scheduler notifies abnormal completion once without flagging normal completion`() = runBlocking {
+        val handledError = CompletableDeferred<Unit>()
+        val exceptionHandler = CoroutineExceptionHandler { _, _ -> handledError.complete(Unit) }
+        val scheduler = CoroutineAlayaTrackingRetryScheduler(
+            CoroutineScope(SupervisorJob() + Dispatchers.Default + exceptionHandler),
+        )
+        val normalCompletion = CompletableDeferred<Unit>()
+        val normalNotifications = AtomicInteger()
+        val failureNotifications = AtomicInteger()
+
+        scheduler.schedule(
+            delayMs = 0,
+            operation = { normalCompletion.complete(Unit) },
+            onCancelled = { normalNotifications.incrementAndGet(); Unit },
+        )
+        scheduler.schedule(
+            delayMs = 0,
+            operation = { error("retry operation failed") },
+            onCancelled = { failureNotifications.incrementAndGet(); Unit },
+        )
+        withTimeout(1_000) { normalCompletion.await() }
+        withTimeout(1_000) { handledError.await() }
+        withTimeout(1_000) {
+            while (failureNotifications.get() == 0) yield()
+        }
+
+        assertEquals(0, normalNotifications.get())
+        assertEquals(1, failureNotifications.get())
+    }
+
+    @Test
     fun `prompt asks for idempotent task center update without raw media`() {
         val prompt = AlayaTaskPrompt.render(
             event("e1", "data:image/png;base64,RAW_MEDIA_MUST_NOT_APPEAR"),
@@ -276,10 +356,11 @@ private class RecordingRetryScheduler : AlayaTrackingRetryScheduler {
     override fun schedule(
         delayMs: Long,
         operation: suspend () -> Unit,
-        onCancelled: suspend () -> Unit,
-    ) {
+        onCancelled: () -> Unit,
+    ): Job {
         delaysMs += delayMs
         scheduled += ScheduledRetry(operation, onCancelled)
+        return Job()
     }
 
     suspend fun runNext() {
@@ -288,7 +369,7 @@ private class RecordingRetryScheduler : AlayaTrackingRetryScheduler {
 
     private data class ScheduledRetry(
         val operation: suspend () -> Unit,
-        val onCancelled: suspend () -> Unit,
+        val onCancelled: () -> Unit,
     )
 }
 
@@ -296,7 +377,7 @@ private class ThrowingRetryScheduler : AlayaTrackingRetryScheduler {
     override fun schedule(
         delayMs: Long,
         operation: suspend () -> Unit,
-        onCancelled: suspend () -> Unit,
+        onCancelled: () -> Unit,
     ) = error("scheduler unavailable")
 }
 
@@ -306,9 +387,10 @@ private class CancelableRetryScheduler : AlayaTrackingRetryScheduler {
     override fun schedule(
         delayMs: Long,
         operation: suspend () -> Unit,
-        onCancelled: suspend () -> Unit,
-    ) {
+        onCancelled: () -> Unit,
+    ): Job {
         scheduled += ScheduledRetry(operation, onCancelled)
+        return Job()
     }
 
     suspend fun cancelNext() {
@@ -317,8 +399,16 @@ private class CancelableRetryScheduler : AlayaTrackingRetryScheduler {
 
     private data class ScheduledRetry(
         val operation: suspend () -> Unit,
-        val onCancelled: suspend () -> Unit,
+        val onCancelled: () -> Unit,
     )
+}
+
+private class QueuedCoroutineDispatcher : CoroutineDispatcher() {
+    override fun dispatch(context: CoroutineContext, block: Runnable) = Unit.also {
+        queuedBlocks += block
+    }
+
+    private val queuedBlocks = ArrayDeque<Runnable>()
 }
 
 private class InMemoryTrackingPreferencesDataStore(
