@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Alaya voice command routing
+- Added verification coverage for package-scoped safe voice-action navigation across Quick Vision, Live AI, LeanEat, WordLearn, and Live Stream; Live Stream is explicitly kept separate from RTMP Stream.
+- Added an OPPO Reno8 5G acceptance matrix covering foreground/background routing, lock deferral, session lifecycle, offline replay, provider fallback, and wake-word measurements.
+
+### Known limitation
+- Tracking uses `chat.send` Agent instructions and cannot guarantee task-center persistence until Alaya exposes a formal task API.
+
 ## [1.0.0] - 2024-12-27
 
 ### 新功能

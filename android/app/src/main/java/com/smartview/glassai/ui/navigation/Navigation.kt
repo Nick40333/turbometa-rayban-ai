@@ -86,8 +86,11 @@ fun TurboMetaNavigation(
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.action != ACTION_EXECUTE_VOICE_ACTION) return
                 val action = parseVoiceActionId(intent.getStringExtra(EXTRA_VOICE_ACTION_ID)) ?: return
-                if (voiceActionDispatcher.pendingAction()?.action != action) return
-                wakeWordNavigationController.onPendingAction()
+                if (voiceActionDispatcher.acceptApplicationScopedBroadcast(action) ==
+                    com.smartview.glassai.services.voice.DispatchResult.DeliveryPending
+                ) {
+                    wakeWordNavigationController.onPendingAction()
+                }
             }
         }
         ContextCompat.registerReceiver(

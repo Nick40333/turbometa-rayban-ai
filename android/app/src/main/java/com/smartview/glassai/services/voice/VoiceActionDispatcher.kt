@@ -140,6 +140,36 @@ internal class VoiceActionDispatcher(
         return DispatchResult.DeliveryPending
     }
 
+    /**
+     * Accepts an already application-scoped broadcast from the navigation host.
+     *
+     * The action is still an enum value parsed by the caller and the registered
+     * receiver is non-exported, so this never turns a broadcast extra into an
+     * arbitrary route or Intent.
+     */
+    @Synchronized
+    fun acceptApplicationScopedBroadcast(action: VoiceActionId): DispatchResult {
+        val current = pending
+        if (current != null && isExpired(current)) {
+            clearPending()
+            return DispatchResult.Expired
+        }
+        if (current != null && current.action != action) return DispatchResult.Ignored
+        if (current == null) {
+            pending = PendingVoiceAction(
+                action = action,
+                sessionId = "",
+                createdElapsedMs = clock.nowMs(),
+                commandId = commandIdGenerator.nextCommandId(),
+            )
+        }
+        if (platform.isDeviceLocked()) {
+            platform.requestUnlock()
+            return DispatchResult.PendingUnlock
+        }
+        return DispatchResult.DeliveryPending
+    }
+
     @Synchronized
     fun resumePendingAfterUnlock(): DispatchResult {
         val action = pending ?: return DispatchResult.NoPending

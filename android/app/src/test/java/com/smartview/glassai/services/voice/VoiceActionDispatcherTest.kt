@@ -138,6 +138,20 @@ class VoiceActionDispatcherTest {
     }
 
     @Test
+    fun `application scoped broadcast creates a safe pending action without launching a host`() {
+        val platform = fakePlatform(locked = false)
+        val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000), fixedCommandIds(COMMAND_1))
+
+        assertEquals(
+            DispatchResult.DeliveryPending,
+            dispatcher.acceptApplicationScopedBroadcast(VoiceActionId.WORD_LEARN),
+        )
+        assertEquals(VoiceActionId.WORD_LEARN, dispatcher.pendingAction()?.action)
+        assertEquals(COMMAND_1, dispatcher.pendingAction()?.commandId)
+        assertTrue(platform.hostLaunchRequests.isEmpty())
+    }
+
+    @Test
     fun `stale command id cannot replace latest pending even for same action`() {
         val platform = fakePlatform(locked = false)
         val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000), fixedCommandIds(COMMAND_2))
