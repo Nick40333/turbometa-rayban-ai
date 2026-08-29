@@ -1,7 +1,16 @@
 package com.smartview.glassai.ui.navigation
 
+import com.smartview.glassai.services.voice.VoiceActionId
+
+internal fun routeFor(action: VoiceActionId): String = when (action) {
+    VoiceActionId.QUICK_VISION -> Screen.QuickVision.route
+    VoiceActionId.LIVE_AI -> Screen.LiveAI.route
+    VoiceActionId.LEAN_EAT -> Screen.LeanEat.route
+    VoiceActionId.WORD_LEARN -> Screen.WordLearn.route
+    VoiceActionId.LIVE_STREAM -> Screen.LiveStream.route
+}
+
 internal class WakeWordNavigationController(
-    private val quickVisionRoute: String,
     private val navigate: (String) -> Unit,
 ) {
     private var active = false
@@ -14,8 +23,8 @@ internal class WakeWordNavigationController(
         active = false
     }
 
-    fun onWakeWordDetected(isResumed: Boolean, currentRoute: String?) {
-        if (!active || !isResumed || currentRoute == quickVisionRoute) return
-        navigate(quickVisionRoute)
+    fun onVoiceAction(action: VoiceActionId) {
+        if (!active) return
+        navigate(routeFor(action))
     }
 }

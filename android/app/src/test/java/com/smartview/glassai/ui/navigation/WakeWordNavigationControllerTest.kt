@@ -1,51 +1,41 @@
 package com.smartview.glassai.ui.navigation
 
+import com.smartview.glassai.services.voice.VoiceActionId
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class WakeWordNavigationControllerTest {
 
     @Test
-    fun `resumed wake event navigates once to Quick Vision`() {
+    fun `valid action navigates to its mapped route`() {
         val destinations = mutableListOf<String>()
-        val controller = WakeWordNavigationController(Screen.QuickVision.route, destinations::add)
+        val controller = WakeWordNavigationController(destinations::add)
         controller.activate()
 
-        controller.onWakeWordDetected(isResumed = true, currentRoute = Screen.Home.route)
+        controller.onVoiceAction(VoiceActionId.LIVE_STREAM)
 
-        assertEquals(listOf(Screen.QuickVision.route), destinations)
+        assertEquals(listOf(Screen.LiveStream.route), destinations)
     }
 
     @Test
-    fun `background wake event does not navigate`() {
-        val destinations = mutableListOf<String>()
-        val controller = WakeWordNavigationController(Screen.QuickVision.route, destinations::add)
-        controller.activate()
-
-        controller.onWakeWordDetected(isResumed = false, currentRoute = Screen.Home.route)
-
-        assertEquals(emptyList<String>(), destinations)
+    fun `invalid action value does not navigate`() {
+        assertNull(parseVoiceActionId("rtmp_stream"))
     }
 
     @Test
-    fun `wake event while already on Quick Vision does not stack destination`() {
-        val destinations = mutableListOf<String>()
-        val controller = WakeWordNavigationController(Screen.QuickVision.route, destinations::add)
-        controller.activate()
-
-        controller.onWakeWordDetected(isResumed = true, currentRoute = Screen.QuickVision.route)
-
-        assertEquals(emptyList<String>(), destinations)
+    fun `missing action value does not navigate`() {
+        assertNull(parseVoiceActionId(null))
     }
 
     @Test
     fun `disposed handler no longer navigates`() {
         val destinations = mutableListOf<String>()
-        val controller = WakeWordNavigationController(Screen.QuickVision.route, destinations::add)
+        val controller = WakeWordNavigationController(destinations::add)
         controller.activate()
         controller.dispose()
 
-        controller.onWakeWordDetected(isResumed = true, currentRoute = Screen.Home.route)
+        controller.onVoiceAction(VoiceActionId.QUICK_VISION)
 
         assertEquals(emptyList<String>(), destinations)
     }

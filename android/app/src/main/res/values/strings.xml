@@ -23,6 +23,9 @@
     <string name="voice_action_lean_eat">LeanEat</string>
     <string name="voice_action_word_learn">WordLearn</string>
     <string name="voice_action_live_stream">Live Stream</string>
+    <string name="voice_action_unlock_required">Unlock your phone to open this shortcut</string>
+    <string name="word_learn_title">WordLearn</string>
+    <string name="word_learn_coming_soon">Word learning is coming soon</string>
 
     <!-- Home Screen -->
     <string name="home_welcome">Welcome to TurboMeta</string>

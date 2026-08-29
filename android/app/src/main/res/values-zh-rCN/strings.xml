@@ -23,6 +23,9 @@
     <string name="voice_action_lean_eat">食物记录</string>
     <string name="voice_action_word_learn">单词学习</string>
     <string name="voice_action_live_stream">直播</string>
+    <string name="voice_action_unlock_required">请解锁手机以打开此快捷功能</string>
+    <string name="word_learn_title">单词学习</string>
+    <string name="word_learn_coming_soon">单词学习功能即将推出</string>
 
     <!-- Home Screen -->
     <string name="home_welcome">欢迎使用 TurboMeta</string>

@@ -17,6 +17,7 @@ import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.smartview.glassai.managers.LanguageManager
+import com.smartview.glassai.services.voice.VoiceActionDispatcher
 import com.smartview.glassai.ui.navigation.TurboMetaNavigation
 import com.smartview.glassai.ui.theme.TurboMetaTheme
 import com.smartview.glassai.viewmodels.WearablesViewModel
@@ -43,6 +44,9 @@ class MainActivity : AppCompatActivity() {
     private var permissionContinuation: CancellableContinuation<PermissionStatus>? = null
     private val permissionMutex = Mutex()
     private var sdkInitialized = false
+    private val voiceActionDispatcher by lazy {
+        VoiceActionDispatcher.getInstance(applicationContext)
+    }
 
     // Android permissions launcher - must be registered at creation time
     private val androidPermissionsLauncher = registerForActivityResult(
@@ -99,6 +103,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        voiceActionDispatcher.resumePendingAfterUnlock()
     }
 
     private fun checkAndRequestPermissions() {

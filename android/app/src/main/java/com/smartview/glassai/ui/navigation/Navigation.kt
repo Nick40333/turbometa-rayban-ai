@@ -10,14 +10,11 @@ import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -26,7 +23,9 @@ import androidx.navigation.compose.rememberNavController
 import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.smartview.glassai.R
-import com.smartview.glassai.services.WakeWordService
+import com.smartview.glassai.services.voice.ACTION_EXECUTE_VOICE_ACTION
+import com.smartview.glassai.services.voice.EXTRA_VOICE_ACTION_ID
+import com.smartview.glassai.services.voice.VoiceActionId
 import com.smartview.glassai.ui.screens.*
 import com.smartview.glassai.ui.theme.Primary
 import com.smartview.glassai.viewmodels.WearablesViewModel
@@ -41,6 +40,7 @@ sealed class Screen(val route: String) {
     object Records : Screen("records")
     object Gallery : Screen("gallery")
     object LiveStream : Screen("live_stream")
+    object WordLearn : Screen("word_learn")
     object RTMPStream : Screen("rtmp_stream")
     object QuickVisionMode : Screen("quick_vision_mode")
     object LiveAIMode : Screen("live_ai_mode")
@@ -57,6 +57,9 @@ sealed class BottomNavItem(
     object Settings : BottomNavItem("settings", Icons.Default.Person, R.string.settings)
 }
 
+internal fun parseVoiceActionId(value: String?): VoiceActionId? =
+    runCatching { VoiceActionId.valueOf(value.orEmpty()) }.getOrNull()
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TurboMetaNavigation(
@@ -65,29 +68,27 @@ fun TurboMetaNavigation(
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val wakeWordNavigationController = remember(navController) {
-        WakeWordNavigationController(Screen.QuickVision.route) { route ->
+        WakeWordNavigationController { route ->
             navController.navigate(route) {
                 launchSingleTop = true
             }
         }
     }
 
-    DisposableEffect(context, lifecycleOwner, wakeWordNavigationController) {
+    DisposableEffect(context, wakeWordNavigationController) {
         wakeWordNavigationController.activate()
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                wakeWordNavigationController.onWakeWordDetected(
-                    isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
-                    currentRoute = navController.currentDestination?.route,
-                )
+                if (intent.action != ACTION_EXECUTE_VOICE_ACTION) return
+                val action = parseVoiceActionId(intent.getStringExtra(EXTRA_VOICE_ACTION_ID)) ?: return
+                wakeWordNavigationController.onVoiceAction(action)
             }
         }
         ContextCompat.registerReceiver(
             context,
             receiver,
-            IntentFilter(WakeWordService.ACTION_WAKE_WORD_DETECTED),
+            IntentFilter(ACTION_EXECUTE_VOICE_ACTION),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         onDispose {
@@ -254,6 +255,14 @@ fun TurboMetaNavigation(
             composable(Screen.LiveStream.route) {
                 SimpleLiveStreamScreen(
                     wearablesViewModel = wearablesViewModel,
+                    onBackClick = {
+                        navController.popBackStack()
+                    }
+                )
+            }
+
+            composable(Screen.WordLearn.route) {
+                WordLearnComingSoonScreen(
                     onBackClick = {
                         navController.popBackStack()
                     }
