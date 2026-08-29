@@ -10,6 +10,7 @@ class VoiceSessionCoordinator {
 
     private var sessionId: String? = null
     private var pendingAlayaText: String? = null
+    private var alayaRequestInFlight = false
     private var pendingShortcut: VoiceActionId? = null
     private var alayaRetryCount = 0
 
@@ -46,9 +47,12 @@ class VoiceSessionCoordinator {
         return if (text == null) {
             state = VoiceSessionState.WAITING_COMMAND
             listOf(VoiceSessionEffect.StartCommandCapture(activeSessionId))
-        } else {
+        } else if (!alayaRequestInFlight) {
+            alayaRequestInFlight = true
             state = VoiceSessionState.ALAYA_DIALOG_RESPONDING
             listOf(VoiceSessionEffect.SendToAlaya(activeSessionId, text))
+        } else {
+            emptyList()
         }
     }
 
@@ -58,8 +62,10 @@ class VoiceSessionCoordinator {
             sessionId?.let { listOf(VoiceSessionEffect.StartCommandCapture(it)) } ?: emptyList()
         }
 
-        state == VoiceSessionState.CONNECTING_ALAYA ||
-            state == VoiceSessionState.ALAYA_DIALOG_RESPONDING -> retryOrEndAlaya()
+        state == VoiceSessionState.CONNECTING_ALAYA && pendingAlayaText != null && !alayaRequestInFlight ->
+            retryOrEndAlaya()
+
+        state == VoiceSessionState.ALAYA_DIALOG_RESPONDING && alayaRequestInFlight -> retryOrEndAlaya()
 
         else -> emptyList()
     }
@@ -74,6 +80,7 @@ class VoiceSessionCoordinator {
 
         return if (event.action == null) {
             pendingAlayaText = event.text
+            alayaRequestInFlight = true
             state = VoiceSessionState.ALAYA_DIALOG_RESPONDING
             listOf(
                 VoiceSessionEffect.SendToAlaya(activeSessionId, event.text),
@@ -94,10 +101,12 @@ class VoiceSessionCoordinator {
     private fun replyCompleted(
         event: VoiceSessionEvent.AlayaReplyCompleted,
     ): List<VoiceSessionEffect> {
-        if (state != VoiceSessionState.ALAYA_DIALOG_RESPONDING) return emptyList()
+        if (state != VoiceSessionState.ALAYA_DIALOG_RESPONDING || !alayaRequestInFlight) return emptyList()
 
         pendingAlayaText = null
+        alayaRequestInFlight = false
         alayaRetryCount = 0
+        state = VoiceSessionState.ALAYA_DIALOG_SPEAKING
         return listOf(
             VoiceSessionEffect.Speak(event.text),
             VoiceSessionEffect.CancelTimeout,
@@ -106,7 +115,7 @@ class VoiceSessionCoordinator {
     }
 
     private fun alayaReplyFailed(): List<VoiceSessionEffect> {
-        if (state != VoiceSessionState.ALAYA_DIALOG_RESPONDING) return emptyList()
+        if (state != VoiceSessionState.ALAYA_DIALOG_RESPONDING || !alayaRequestInFlight) return emptyList()
         return retryOrEndAlaya()
     }
 
@@ -114,6 +123,7 @@ class VoiceSessionCoordinator {
         val activeSessionId = sessionId ?: return emptyList()
         return if (alayaRetryCount == 0 && pendingAlayaText != null) {
             alayaRetryCount = 1
+            alayaRequestInFlight = false
             state = VoiceSessionState.CONNECTING_ALAYA
             listOf(VoiceSessionEffect.ConnectToAlaya(activeSessionId))
         } else {
@@ -127,7 +137,7 @@ class VoiceSessionCoordinator {
     }
 
     private fun ttsCompleted(): List<VoiceSessionEffect> {
-        if (state != VoiceSessionState.ALAYA_DIALOG_RESPONDING) return emptyList()
+        if (state != VoiceSessionState.ALAYA_DIALOG_SPEAKING) return emptyList()
         val activeSessionId = sessionId ?: return emptyList()
         state = VoiceSessionState.ALAYA_DIALOG_LISTENING
         return listOf(VoiceSessionEffect.StartCommandCapture(activeSessionId))
@@ -170,6 +180,7 @@ class VoiceSessionCoordinator {
         state = VoiceSessionState.IDLE
         sessionId = null
         pendingAlayaText = null
+        alayaRequestInFlight = false
         pendingShortcut = null
         alayaRetryCount = 0
         return emptyList()
@@ -194,6 +205,7 @@ enum class VoiceSessionState {
     WAITING_COMMAND,
     ALAYA_DIALOG_LISTENING,
     ALAYA_DIALOG_RESPONDING,
+    ALAYA_DIALOG_SPEAKING,
     EXECUTING_SHORTCUT,
     WAITING_FOR_UNLOCK,
     ENDING,

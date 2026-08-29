@@ -74,7 +74,6 @@ class VoiceSessionCoordinatorTest {
 
         subject.onEvent(VoiceSessionEvent.AlayaReplyCompleted("你好"))
 
-        assertEquals(VoiceSessionState.ALAYA_DIALOG_RESPONDING, subject.state)
         assertEquals(
             listOf(VoiceSessionEffect.StartCommandCapture("s1")),
             subject.onEvent(VoiceSessionEvent.TtsCompleted),
@@ -108,6 +107,42 @@ class VoiceSessionCoordinatorTest {
 
         assertTrue(subject.onEvent(VoiceSessionEvent.CleanupCompleted).isEmpty())
         assertEquals(VoiceSessionState.IDLE, subject.state)
+    }
+
+    @Test
+    fun `command received while connecting is sent only once when gateway becomes ready`() {
+        val subject = VoiceSessionCoordinator()
+
+        subject.onEvent(VoiceSessionEvent.WakeAccepted("s1"))
+        val commandEffects = subject.onEvent(VoiceSessionEvent.CommandRecognized("天气如何", null))
+        val readyEffects = subject.onEvent(VoiceSessionEvent.GatewayReady)
+
+        assertEquals(
+            1,
+            (commandEffects + readyEffects).count {
+                it == VoiceSessionEffect.SendToAlaya("s1", "天气如何")
+            },
+        )
+    }
+
+    @Test
+    fun `stale TTS completion is ignored while waiting for Alaya reply`() {
+        val subject = readyCoordinator("s1")
+        subject.onEvent(VoiceSessionEvent.CommandRecognized("你好", null))
+
+        assertTrue(subject.onEvent(VoiceSessionEvent.TtsCompleted).isEmpty())
+        assertEquals(VoiceSessionState.ALAYA_DIALOG_RESPONDING, subject.state)
+    }
+
+    @Test
+    fun `reply and failure events are ignored while waiting for TTS completion`() {
+        val subject = readyCoordinator("s1")
+        subject.onEvent(VoiceSessionEvent.CommandRecognized("你好", null))
+        subject.onEvent(VoiceSessionEvent.AlayaReplyCompleted("第一条回复"))
+
+        assertTrue(subject.onEvent(VoiceSessionEvent.AlayaReplyCompleted("重复回复")).isEmpty())
+        assertTrue(subject.onEvent(VoiceSessionEvent.AlayaReplyFailed).isEmpty())
+        assertTrue(subject.onEvent(VoiceSessionEvent.GatewayFailed).isEmpty())
     }
 
     @Test
