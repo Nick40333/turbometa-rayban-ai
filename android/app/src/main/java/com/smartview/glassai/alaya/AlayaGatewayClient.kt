@@ -331,8 +331,8 @@ class AlayaGatewayClient(
                 stateCommit = commitStateLocked(AlayaConnectionState.FAILED),
             )
         }
-        publishState(detached.stateCommit)
         detached.socket?.cancel()
+        publishState(detached.stateCommit)
         notifyFailure(detached, error)
     }
 
@@ -456,7 +456,17 @@ class AlayaGatewayClient(
         override val replayCache: List<AlayaConnectionState>
             get() = listOf(value)
 
-        override suspend fun collect(collector: FlowCollector<AlayaConnectionState>): Nothing =
-            commits.collect { collector.emit(it.state) }
+        override suspend fun collect(collector: FlowCollector<AlayaConnectionState>): Nothing {
+            var hasLastState = false
+            var lastState: AlayaConnectionState? = null
+            commits.collect { commit ->
+                val nextState = commit.state
+                if (!hasLastState || nextState != lastState) {
+                    hasLastState = true
+                    lastState = nextState
+                    collector.emit(nextState)
+                }
+            }
+        }
     }
 }

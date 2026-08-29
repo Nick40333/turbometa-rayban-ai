@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
@@ -22,10 +23,13 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -63,15 +67,47 @@ class AlayaGatewayClientTest {
         assertTrue(hello.methods.containsAll(listOf("glasses.vision", "chat.send")))
     }
 
-    @Test fun `missing chat capability rejects connection`() = runBlocking {
-        server.enqueue(webSocket { ws, frame ->
-            if (frame["method"]?.asString == "connect") hello(ws, frame["id"].asLong, listOf("glasses.vision"))
+    @Test fun `missing capability cancels socket before blocked FAILED publication`() = runBlocking {
+        val failedCollectorEntered = CountDownLatch(1)
+        val releaseFailedCollector = CountDownLatch(1)
+        val failedSocketTerminated = CountDownLatch(1)
+        val failedSocketTerminations = AtomicInteger()
+        server.enqueue(webSocket(onTerminated = {
+            failedSocketTerminations.incrementAndGet()
+            failedSocketTerminated.countDown()
+        }) { ws, frame ->
+            if (frame["method"]?.asString == "connect") {
+                hello(ws, frame["id"].asLong, listOf("glasses.vision"))
+            }
         })
+        val collector = launch(
+            context = Dispatchers.Unconfined,
+            start = CoroutineStart.UNDISPATCHED,
+        ) {
+            client.state.collect { state ->
+                if (state == AlayaConnectionState.FAILED) {
+                    failedCollectorEntered.countDown()
+                    releaseFailedCollector.await(5, TimeUnit.SECONDS)
+                }
+            }
+        }
+        val connection = async(Dispatchers.IO) {
+            runCatching { client.connect(credentials(), "local-1") }.exceptionOrNull()
+        }
 
-        val error = runCatching { client.connect(credentials(), "local-1") }.exceptionOrNull()
+        try {
+            assertTrue(failedCollectorEntered.await(2, TimeUnit.SECONDS))
+            assertTrue(failedSocketTerminated.await(2, TimeUnit.SECONDS))
+            assertFalse(connection.isCompleted)
+        } finally {
+            releaseFailedCollector.countDown()
+            collector.cancel()
+        }
 
+        val error = withTimeout(2_000) { connection.await() }
         assertTrue(error is MissingCapability)
         assertEquals(AlayaConnectionState.FAILED, client.state.value)
+        assertEquals(1, failedSocketTerminations.get())
     }
 
     @Test fun `rejected hello releases failed socket exactly once before reconnect and close`() = runBlocking {
@@ -491,6 +527,57 @@ class AlayaGatewayClientTest {
         } finally {
             releaseFailedCollector.countDown()
             collector.cancel()
+        }
+    }
+
+    @Test fun `state collector conflates an unobserved FAILED to READY cycle`() = runBlocking {
+        val firstServerSocket = AtomicReference<WebSocket>()
+        server.enqueue(webSocket { ws, frame ->
+            firstServerSocket.compareAndSet(null, ws)
+            if (frame["method"]?.asString == "connect") {
+                hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+            }
+        })
+        server.enqueue(webSocket { ws, frame ->
+            if (frame["method"]?.asString == "connect") {
+                hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+            }
+        })
+        client.connect(credentials(), "local-1")
+        val collectorDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val observedStates = CopyOnWriteArrayList<AlayaConnectionState>()
+        val firstReadyEntered = CountDownLatch(1)
+        val releaseFirstReady = CountDownLatch(1)
+        val collector = launch(collectorDispatcher) {
+            client.state.collect { state ->
+                observedStates += state
+                if (state == AlayaConnectionState.READY && firstReadyEntered.count > 0) {
+                    firstReadyEntered.countDown()
+                    releaseFirstReady.await(5, TimeUnit.SECONDS)
+                }
+            }
+        }
+
+        try {
+            assertTrue(firstReadyEntered.await(2, TimeUnit.SECONDS))
+            checkNotNull(firstServerSocket.get()).close(1011, "conflate failed state")
+            withTimeout(2_000) {
+                while (client.state.value != AlayaConnectionState.FAILED) delay(10)
+            }
+
+            client.reconnect()
+            assertEquals(AlayaConnectionState.READY, client.state.value)
+            assertEquals(listOf(AlayaConnectionState.READY), client.state.replayCache)
+
+            releaseFirstReady.countDown()
+            withTimeout(2_000) { async(collectorDispatcher) { Unit }.await() }
+
+            assertEquals(listOf(AlayaConnectionState.READY), observedStates.toList())
+        } finally {
+            releaseFirstReady.countDown()
+            collector.cancel()
+            withTimeout(2_000) { collector.join() }
+            collectorDispatcher.close()
         }
     }
 
