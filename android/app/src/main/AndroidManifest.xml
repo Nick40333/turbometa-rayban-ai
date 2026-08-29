@@ -60,6 +60,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".diagnostics.GlassesMicProbeActivity"
+            android:exported="false"
+            android:theme="@style/Theme.TurboMeta" />
+
         <!-- FileProvider for sharing photos -->
         <provider
             android:name="androidx.core.content.FileProvider"
