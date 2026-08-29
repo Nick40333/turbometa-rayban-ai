@@ -3,23 +3,38 @@ package com.smartview.glassai.services.voice
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 fun interface AlayaTrackingRetryScheduler {
-    fun schedule(delayMs: Long, operation: suspend () -> Unit)
+    fun schedule(
+        delayMs: Long,
+        operation: suspend () -> Unit,
+        onCancelled: suspend () -> Unit,
+    )
 }
 
 class CoroutineAlayaTrackingRetryScheduler(
     private val scope: CoroutineScope,
 ) : AlayaTrackingRetryScheduler {
-    override fun schedule(delayMs: Long, operation: suspend () -> Unit) {
+    override fun schedule(
+        delayMs: Long,
+        operation: suspend () -> Unit,
+        onCancelled: suspend () -> Unit,
+    ) {
         scope.launch {
-            delay(delayMs)
-            operation()
+            try {
+                delay(delayMs)
+                operation()
+            } catch (error: CancellationException) {
+                withContext(NonCancellable) { onCancelled() }
+                throw error
+            }
         }
     }
 }
@@ -35,8 +50,10 @@ class AlayaTaskTracker(
     private var scheduledRetryEventId: String? = null
 
     suspend fun track(event: AlayaTrackingEvent) {
-        queue.enqueue(event)
-        replayPending()
+        replayMutex.withLock {
+            queue.enqueue(event)
+            replayLocked()
+        }
     }
 
     suspend fun replayPending() {
@@ -57,16 +74,17 @@ class AlayaTaskTracker(
                 conversation.sendTrackingPrompt(event.eventId, AlayaTaskPrompt.render(event))
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
-                if (event.attempts >= MAX_RETRY_ATTEMPTS) {
-                    queue.discardHead(event.eventId)
-                    scheduledRetryEventId = null
-                    continue
+                when (val outcome = queue.recordHeadFailure(event.eventId, MAX_RETRY_ATTEMPTS)) {
+                    is AlayaTrackingFailureOutcome.RetryScheduled -> {
+                        scheduleRetry(event.eventId, outcome.attempts)
+                        return
+                    }
+                    AlayaTrackingFailureOutcome.Exhausted -> {
+                        scheduledRetryEventId = null
+                        continue
+                    }
+                    AlayaTrackingFailureOutcome.NotHead -> return
                 }
-                scheduledRetryEventId = event.eventId
-                retryScheduler.schedule(RETRY_DELAYS_MS[event.attempts]) {
-                    retryScheduledEvent(event.eventId)
-                }
-                return
             }
 
             if (!queue.acknowledgeHead(event.eventId)) return
@@ -77,8 +95,29 @@ class AlayaTaskTracker(
         replayMutex.withLock {
             if (scheduledRetryEventId != eventId) return
             scheduledRetryEventId = null
-            if (!queue.incrementHeadAttempts(eventId)) return
             replayLocked()
+        }
+    }
+
+    private suspend fun retryScheduledEventCancelled(eventId: String) {
+        replayMutex.withLock {
+            if (scheduledRetryEventId == eventId) {
+                scheduledRetryEventId = null
+            }
+        }
+    }
+
+    private suspend fun scheduleRetry(eventId: String, attempts: Int) {
+        scheduledRetryEventId = eventId
+        try {
+            retryScheduler.schedule(
+                delayMs = RETRY_DELAYS_MS[attempts - 1],
+                operation = { retryScheduledEvent(eventId) },
+                onCancelled = { retryScheduledEventCancelled(eventId) },
+            )
+        } catch (error: Throwable) {
+            scheduledRetryEventId = null
+            if (error is CancellationException) throw error
         }
     }
 

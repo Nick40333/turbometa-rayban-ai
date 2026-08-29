@@ -7,7 +7,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
+import com.google.gson.JsonParser
 import java.util.logging.Logger
 import kotlinx.coroutines.flow.first
 
@@ -37,10 +37,23 @@ interface AlayaTrackingQueueStore {
 
     suspend fun acknowledgeHead(eventId: String): Boolean
 
-    suspend fun incrementHeadAttempts(eventId: String): Boolean
-
-    suspend fun discardHead(eventId: String): Boolean
+    suspend fun recordHeadFailure(
+        eventId: String,
+        maxScheduledRetries: Int,
+    ): AlayaTrackingFailureOutcome
 }
+
+sealed interface AlayaTrackingFailureOutcome {
+    data class RetryScheduled(val attempts: Int) : AlayaTrackingFailureOutcome
+
+    data object Exhausted : AlayaTrackingFailureOutcome
+
+    data object NotHead : AlayaTrackingFailureOutcome
+}
+
+class CorruptAlayaTrackingQueueException : IllegalStateException(
+    "Alaya tracking queue JSON is corrupt and was left unchanged",
+)
 
 private val Context.alayaTrackingQueueDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "alaya_tracking_queue",
@@ -74,22 +87,28 @@ class DataStoreAlayaTrackingQueueStore(
 
     override suspend fun acknowledgeHead(eventId: String): Boolean = removeHead(eventId)
 
-    override suspend fun incrementHeadAttempts(eventId: String): Boolean {
-        var incremented = false
+    override suspend fun recordHeadFailure(
+        eventId: String,
+        maxScheduledRetries: Int,
+    ): AlayaTrackingFailureOutcome {
+        require(maxScheduledRetries > 0) { "maxScheduledRetries must be positive" }
+        var outcome: AlayaTrackingFailureOutcome = AlayaTrackingFailureOutcome.NotHead
         dataStore.edit { preferences ->
             val current = preferences.queue()
-            if (current.firstOrNull()?.eventId == eventId) {
+            val head = current.firstOrNull()
+            if (head?.eventId == eventId && head.attempts >= maxScheduledRetries) {
+                preferences[QUEUE_KEY] = AlayaTrackingQueueCodec.encode(current.drop(1))
+                outcome = AlayaTrackingFailureOutcome.Exhausted
+            } else if (head?.eventId == eventId) {
                 val updated = current.toMutableList().apply {
-                    this[0] = first().copy(attempts = first().attempts + 1)
+                    this[0] = head.copy(attempts = head.attempts + 1)
                 }
                 preferences[QUEUE_KEY] = AlayaTrackingQueueCodec.encode(updated)
-                incremented = true
+                outcome = AlayaTrackingFailureOutcome.RetryScheduled(updated.first().attempts)
             }
         }
-        return incremented
+        return outcome
     }
-
-    override suspend fun discardHead(eventId: String): Boolean = removeHead(eventId)
 
     private suspend fun removeHead(eventId: String): Boolean {
         var removed = false
@@ -116,15 +135,42 @@ class DataStoreAlayaTrackingQueueStore(
 
 internal object AlayaTrackingQueueCodec {
     private val gson = Gson()
-    private val listType = object : TypeToken<List<AlayaTrackingEvent>>() {}.type
 
     fun encode(events: List<AlayaTrackingEvent>): String = gson.toJson(events)
 
-    fun decodeOrEmpty(value: String?): List<AlayaTrackingEvent> = runCatching {
-        gson.fromJson<List<AlayaTrackingEvent>>(value, listType)
-            .orEmpty()
-            .filter { event -> event.eventId.isNotBlank() && event.sessionId.isNotBlank() }
-    }.getOrDefault(emptyList())
+    fun decodeOrEmpty(value: String?): List<AlayaTrackingEvent> {
+        if (value == null) return emptyList()
+        val array = runCatching { JsonParser.parseString(value) }.getOrElse {
+            trackingQueueLogger.severe("Alaya tracking queue JSON is corrupt; refusing to overwrite it")
+            throw CorruptAlayaTrackingQueueException()
+        }.takeIf { it.isJsonArray } ?: run {
+            trackingQueueLogger.severe("Alaya tracking queue JSON is not a list; refusing to overwrite it")
+            throw CorruptAlayaTrackingQueueException()
+        }
+        var discardedItems = 0
+        val recovered = array.asJsonArray.mapNotNull { element ->
+            runCatching { gson.fromJson(element, AlayaTrackingEvent::class.java) }
+                .getOrNull()
+                ?.takeIf(::isValidEvent)
+                ?.sanitized()
+                ?: run {
+                    discardedItems++
+                    null
+                }
+        }
+        if (discardedItems > 0) {
+            trackingQueueLogger.warning("Discarded $discardedItems invalid Alaya tracking queue entries")
+        }
+        return recovered
+    }
+
+    private fun isValidEvent(event: AlayaTrackingEvent): Boolean = runCatching {
+        event.eventId.isNotBlank() &&
+            event.sessionId.isNotBlank() &&
+            event.resultSummary.length >= 0 &&
+            event.actionId.name.isNotBlank() &&
+            event.phase.name.isNotBlank()
+    }.getOrDefault(false)
 }
 
 internal fun AlayaTrackingEvent.sanitized(): AlayaTrackingEvent {
@@ -139,9 +185,18 @@ internal fun AlayaTrackingEvent.sanitized(): AlayaTrackingEvent {
 internal fun sanitizeAlayaTrackingSummary(value: String): String = value
     .trim()
     .replace(RAW_MEDIA_DATA_URI, "[媒体已省略]")
+    .replace(OPENAI_SECRET, "[访问密钥已省略]")
+    .replace(GOOGLE_API_KEY, "[访问密钥已省略]")
+    .replace(BEARER_TOKEN, "[认证令牌已省略]")
+    .replace(JSON_WEB_TOKEN, "[认证令牌已省略]")
     .replace(LONG_BASE64_VALUE, "[长内容已省略]")
     .take(MAX_RESULT_SUMMARY_CHARACTERS)
 
 private const val MAX_RESULT_SUMMARY_CHARACTERS = 200
+private val trackingQueueLogger: Logger = Logger.getLogger(DataStoreAlayaTrackingQueueStore::class.java.name)
 private val RAW_MEDIA_DATA_URI = Regex("""(?is)data:(?:audio|image)/\S+""")
+private val OPENAI_SECRET = Regex("""(?i)\bsk-[A-Za-z0-9_-]{8,}\b""")
+private val GOOGLE_API_KEY = Regex("""\bAIza[A-Za-z0-9_-]{16,}\b""")
+private val BEARER_TOKEN = Regex("""(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=\\-]{8,}""")
+private val JSON_WEB_TOKEN = Regex("""\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b""")
 private val LONG_BASE64_VALUE = Regex("""(?i)(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{80,}={0,2}(?![A-Za-z0-9+/])""")

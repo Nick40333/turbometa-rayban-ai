@@ -9,6 +9,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -73,6 +74,86 @@ class AlayaTaskTrackerTest {
     }
 
     @Test
+    fun `concurrent track on a full queue cannot evict the in flight head`() = runBlocking {
+        val store = DataStoreAlayaTrackingQueueStore(InMemoryTrackingPreferencesDataStore())
+        repeat(200) { index -> store.enqueue(event("e${index + 1}")) }
+        val sender = BlockingHeadThenFailingSecondConversation()
+        val tracker = AlayaTaskTracker(sender, store, RecordingRetryScheduler())
+
+        val replay = async(start = CoroutineStart.UNDISPATCHED) { tracker.replayPending() }
+        withTimeout(1_000) { sender.firstSendStarted.await() }
+        val track = async(start = CoroutineStart.UNDISPATCHED) { tracker.track(event("e201")) }
+
+        assertTrue(track.isActive)
+        assertEquals("e1", store.pending().first().eventId)
+        assertEquals("e200", store.pending().last().eventId)
+        sender.releaseFirstSend.complete(Unit)
+        replay.await()
+        track.await()
+
+        assertEquals(listOf("e1", "e2"), sender.sentEventIds)
+        assertEquals("e2", store.pending().first().eventId)
+        assertEquals("e201", store.pending().last().eventId)
+        assertEquals(200, store.pending().size)
+    }
+
+    @Test
+    fun `failed send persists retry count before restart uses the next backoff tier`() = runBlocking {
+        val dataStore = InMemoryTrackingPreferencesDataStore()
+        val store = DataStoreAlayaTrackingQueueStore(dataStore)
+        store.enqueue(event("e1"))
+        val firstScheduler = RecordingRetryScheduler()
+        AlayaTaskTracker(
+            RecordingTrackingConversation().apply { failOn("e1") },
+            store,
+            firstScheduler,
+        ).replayPending()
+
+        assertEquals(1, store.pending().single().attempts)
+        assertEquals(listOf(1_000L), firstScheduler.delaysMs)
+
+        val restartedScheduler = RecordingRetryScheduler()
+        AlayaTaskTracker(
+            RecordingTrackingConversation().apply { failOn("e1") },
+            DataStoreAlayaTrackingQueueStore(dataStore),
+            restartedScheduler,
+        ).replayPending()
+
+        assertEquals(2, store.pending().single().attempts)
+        assertEquals(listOf(2_000L), restartedScheduler.delaysMs)
+    }
+
+    @Test
+    fun `scheduler failure clears retry state so replay can acknowledge the durable head`() = runBlocking {
+        val store = DataStoreAlayaTrackingQueueStore(InMemoryTrackingPreferencesDataStore())
+        val sender = FailOnceTrackingConversation()
+        val tracker = AlayaTaskTracker(sender, store, ThrowingRetryScheduler())
+        store.enqueue(event("e1"))
+
+        tracker.replayPending()
+        tracker.replayPending()
+
+        assertEquals(listOf("e1", "e1"), sender.sentEventIds)
+        assertTrue(store.pending().isEmpty())
+    }
+
+    @Test
+    fun `cancelled scheduled retry clears retry state so replay can acknowledge the durable head`() = runBlocking {
+        val store = DataStoreAlayaTrackingQueueStore(InMemoryTrackingPreferencesDataStore())
+        val sender = FailOnceTrackingConversation()
+        val scheduler = CancelableRetryScheduler()
+        val tracker = AlayaTaskTracker(sender, store, scheduler)
+        store.enqueue(event("e1"))
+
+        tracker.replayPending()
+        scheduler.cancelNext()
+        tracker.replayPending()
+
+        assertEquals(listOf("e1", "e1"), sender.sentEventIds)
+        assertTrue(store.pending().isEmpty())
+    }
+
+    @Test
     fun `prompt asks for idempotent task center update without raw media`() {
         val prompt = AlayaTaskPrompt.render(
             event("e1", "data:image/png;base64,RAW_MEDIA_MUST_NOT_APPEAR"),
@@ -86,6 +167,26 @@ class AlayaTaskTrackerTest {
         assertFalse(prompt.contains("RAW_MEDIA_MUST_NOT_APPEAR"))
     }
 
+    @Test
+    fun `queue JSON and final prompt redact credentials`() = runBlocking {
+        val dataStore = InMemoryTrackingPreferencesDataStore()
+        val store = DataStoreAlayaTrackingQueueStore(dataStore)
+        val summary = """
+            sk-abcdefghijklmnopqrstuvwxyz123456
+            AIzaSyA_1234567890abcdefghijklmnop
+            Bearer bearer-token-value-123456
+            eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature
+        """.trimIndent()
+        val trackingEvent = event("e1", summary)
+
+        store.enqueue(trackingEvent)
+        val persistedJson = dataStore.data.first().asMap().values.single().toString()
+        val prompt = AlayaTaskPrompt.render(trackingEvent)
+
+        assertCredentialsAbsent(persistedJson)
+        assertCredentialsAbsent(prompt)
+    }
+
     private fun event(
         eventId: String,
         summary: String = "快捷功能已执行",
@@ -97,6 +198,13 @@ class AlayaTaskTrackerTest {
         timestampEpochMs = 1234L,
         resultSummary = summary,
     )
+
+    private fun assertCredentialsAbsent(value: String) {
+        assertFalse(value.contains("sk-abcdefghijklmnopqrstuvwxyz123456"))
+        assertFalse(value.contains("AIzaSyA_1234567890abcdefghijklmnop"))
+        assertFalse(value.contains("bearer-token-value-123456"))
+        assertFalse(value.contains("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature"))
+    }
 }
 
 private class RecordingTrackingConversation : AlayaConversation {
@@ -131,18 +239,86 @@ private class BlockingTrackingConversation : AlayaConversation {
     }
 }
 
+private class BlockingHeadThenFailingSecondConversation : AlayaConversation {
+    val firstSendStarted = CompletableDeferred<Unit>()
+    val releaseFirstSend = CompletableDeferred<Unit>()
+    val sentEventIds = mutableListOf<String>()
+
+    override fun send(conversationId: String, text: String): Flow<AlayaConversationEvent> = emptyFlow()
+
+    override suspend fun sendTrackingPrompt(eventId: String, prompt: String) {
+        sentEventIds += eventId
+        when (eventId) {
+            "e1" -> {
+                firstSendStarted.complete(Unit)
+                releaseFirstSend.await()
+            }
+            "e2" -> error("offline")
+        }
+    }
+}
+
+private class FailOnceTrackingConversation : AlayaConversation {
+    val sentEventIds = mutableListOf<String>()
+
+    override fun send(conversationId: String, text: String): Flow<AlayaConversationEvent> = emptyFlow()
+
+    override suspend fun sendTrackingPrompt(eventId: String, prompt: String) {
+        sentEventIds += eventId
+        if (sentEventIds.size == 1) error("offline")
+    }
+}
+
 private class RecordingRetryScheduler : AlayaTrackingRetryScheduler {
     val delaysMs = mutableListOf<Long>()
-    private val scheduled = ArrayDeque<suspend () -> Unit>()
+    private val scheduled = ArrayDeque<ScheduledRetry>()
 
-    override fun schedule(delayMs: Long, operation: suspend () -> Unit) {
+    override fun schedule(
+        delayMs: Long,
+        operation: suspend () -> Unit,
+        onCancelled: suspend () -> Unit,
+    ) {
         delaysMs += delayMs
-        scheduled += operation
+        scheduled += ScheduledRetry(operation, onCancelled)
     }
 
     suspend fun runNext() {
-        scheduled.removeFirst().invoke()
+        scheduled.removeFirst().operation()
     }
+
+    private data class ScheduledRetry(
+        val operation: suspend () -> Unit,
+        val onCancelled: suspend () -> Unit,
+    )
+}
+
+private class ThrowingRetryScheduler : AlayaTrackingRetryScheduler {
+    override fun schedule(
+        delayMs: Long,
+        operation: suspend () -> Unit,
+        onCancelled: suspend () -> Unit,
+    ) = error("scheduler unavailable")
+}
+
+private class CancelableRetryScheduler : AlayaTrackingRetryScheduler {
+    private val scheduled = ArrayDeque<ScheduledRetry>()
+
+    override fun schedule(
+        delayMs: Long,
+        operation: suspend () -> Unit,
+        onCancelled: suspend () -> Unit,
+    ) {
+        scheduled += ScheduledRetry(operation, onCancelled)
+    }
+
+    suspend fun cancelNext() {
+        scheduled.removeFirst().onCancelled()
+    }
+
+    private data class ScheduledRetry(
+        val operation: suspend () -> Unit,
+        val onCancelled: suspend () -> Unit,
+    )
 }
 
 private class InMemoryTrackingPreferencesDataStore(

@@ -3,6 +3,8 @@ package com.smartview.glassai.services.voice
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.mutablePreferencesOf
+import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -56,6 +58,19 @@ class AlayaTrackingQueueStoreTest {
         assertTrue(pending.first().resultSummary.length <= 200)
         assertFalse(pending.last().resultSummary.contains("data:image"))
         assertFalse(pending.last().resultSummary.contains("THIS_MUST_NOT_BE_PERSISTED"))
+    }
+
+    @Test
+    fun `corrupt JSON is preserved when enqueue is refused`() = runTrackingTest {
+        val queueKey = stringPreferencesKey("alaya_tracking_queue_v1")
+        val corruptJson = "{ definitely-not-a-json-list"
+        val dataStore = InMemoryPreferencesDataStore(mutablePreferencesOf(queueKey to corruptJson))
+        val store = DataStoreAlayaTrackingQueueStore(dataStore)
+
+        val error = runCatching { store.enqueue(event("e1")) }.exceptionOrNull()
+
+        assertTrue(error is CorruptAlayaTrackingQueueException)
+        assertEquals(corruptJson, dataStore.data.first()[queueKey])
     }
 
     private fun event(
