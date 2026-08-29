@@ -153,8 +153,12 @@ class WakeWordService : Service() {
             }
         },
         finish = { startId ->
-            if (!destroyed.get() && stopSelfResult(startId)) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+            if (destroyed.get()) {
+                false
+            } else {
+                stopSelfResult(startId).also { stopped ->
+                    if (stopped) stopForeground(STOP_FOREGROUND_REMOVE)
+                }
             }
         },
     )

@@ -1,6 +1,5 @@
 package com.smartview.glassai.services.wakeword
 
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -78,22 +77,59 @@ internal class VoiceServiceStopController(
     private val scope: CoroutineScope,
     private val mainDispatcher: CoroutineDispatcher,
     private val teardown: suspend () -> Unit,
-    private val finish: (startId: Int) -> Unit,
+    private val finish: (startId: Int) -> Boolean,
 ) {
-    private val stopInProgress = AtomicBoolean(false)
+    private val stateLock = Any()
+    private var workerRunning = false
+    private var latestStartId = Int.MIN_VALUE
+    private var requestVersion = 0L
 
     fun requestStop(startId: Int): Boolean {
-        if (!stopInProgress.compareAndSet(false, true)) return false
+        val launchWorker = synchronized(stateLock) {
+            if (startId > latestStartId) {
+                latestStartId = startId
+                requestVersion += 1
+            }
+            if (workerRunning) {
+                false
+            } else {
+                workerRunning = true
+                true
+            }
+        }
+        if (!launchWorker) return false
         scope.launch {
             try {
                 teardown()
             } finally {
                 withContext(NonCancellable + mainDispatcher) {
-                    runCatching { finish(startId) }
-                    stopInProgress.set(false)
+                    finishLatestStopRequests()
                 }
             }
         }
         return true
     }
+
+    private fun finishLatestStopRequests() {
+        while (true) {
+            val snapshot = synchronized(stateLock) {
+                StopRequestSnapshot(latestStartId, requestVersion)
+            }
+            val stopped = runCatching { finish(snapshot.startId) }.getOrDefault(false)
+            val retryWithNewerStop = synchronized(stateLock) {
+                if (!stopped && requestVersion != snapshot.version) {
+                    true
+                } else {
+                    workerRunning = false
+                    false
+                }
+            }
+            if (!retryWithNewerStop) return
+        }
+    }
+
+    private data class StopRequestSnapshot(
+        val startId: Int,
+        val version: Long,
+    )
 }
