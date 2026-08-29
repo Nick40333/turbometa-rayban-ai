@@ -1,24 +1,12 @@
 package com.smartview.glassai.services.wakeword
 
 import com.smartview.glassai.services.dispatchWakeWord
-import com.smartview.glassai.services.releaseWakeWordGateForTerminalStatus
-import com.smartview.glassai.services.shouldPauseWakeAudioForQuickVisionStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WakeWordRuntimeObservabilityTest {
-
-    @Test
-    fun `wake audio remains paused until quick vision finishes speaking`() {
-        assertTrue(shouldPauseWakeAudioForQuickVisionStatus("started"))
-        assertTrue(shouldPauseWakeAudioForQuickVisionStatus("streaming"))
-        assertTrue(shouldPauseWakeAudioForQuickVisionStatus("analyzing"))
-        assertTrue(shouldPauseWakeAudioForQuickVisionStatus("complete"))
-        assertFalse(shouldPauseWakeAudioForQuickVisionStatus("finished"))
-        assertFalse(shouldPauseWakeAudioForQuickVisionStatus("error"))
-    }
 
     @Test
     fun `accepted dispatch reports accepted decision and success`() {
@@ -77,27 +65,4 @@ class WakeWordRuntimeObservabilityTest {
         assertEquals(WakeWordGateDecision.DEBOUNCED, gate.tryAcquireWithDecision(20_001))
     }
 
-    @Test
-    fun `terminal status reports one actual busy to idle release`() {
-        val gate = WakeWordGate(10_000)
-        val releases = mutableListOf<String>()
-        assertTrue(gate.tryAcquire(20_000))
-
-        assertTrue(releaseWakeWordGateForTerminalStatus(gate, "finished", releases::add))
-        assertFalse(releaseWakeWordGateForTerminalStatus(gate, "finished", releases::add))
-
-        assertEquals(listOf("finished"), releases)
-    }
-
-    @Test
-    fun `duplicate and unrelated terminal statuses do not report a release`() {
-        val gate = WakeWordGate(10_000)
-        val releases = mutableListOf<String>()
-
-        assertFalse(releaseWakeWordGateForTerminalStatus(gate, "finished", releases::add))
-        assertFalse(releaseWakeWordGateForTerminalStatus(gate, "error", releases::add))
-        assertFalse(releaseWakeWordGateForTerminalStatus(gate, "complete", releases::add))
-
-        assertEquals(emptyList<String>(), releases)
-    }
 }

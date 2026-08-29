@@ -2,7 +2,6 @@ package com.smartview.glassai.services.wakeword
 
 import com.smartview.glassai.services.ZeroReadBackoff
 import com.smartview.glassai.services.dispatchWakeWord
-import com.smartview.glassai.services.isTerminalQuickVisionStatus
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -43,34 +42,14 @@ class WakeWordGateTest {
     }
 
     @Test
-    fun `finished Quick Vision completion releases gate after debounce`() {
-        val gate = WakeWordGate(10_000)
-        assertTrue(gate.tryAcquire(20_000))
-
-        if (isTerminalQuickVisionStatus("finished")) gate.release()
-
-        assertTrue(gate.tryAcquire(30_000))
-    }
-
-    @Test
-    fun `error Quick Vision completion releases gate after debounce`() {
-        val gate = WakeWordGate(10_000)
-        assertTrue(gate.tryAcquire(20_000))
-
-        if (isTerminalQuickVisionStatus("error")) gate.release()
-
-        assertTrue(gate.tryAcquire(30_000))
-    }
-
-    @Test
-    fun `Quick Vision dispatch failure releases gate after debounce`() {
+    fun `wake dispatch failure releases gate after debounce`() {
         val gate = WakeWordGate(10_000)
 
         assertFalse(
             dispatchWakeWord(
                 gate = gate,
                 nowMs = 20_000,
-                dispatch = { throw IllegalStateException("Quick Vision start failed") },
+                dispatch = { throw IllegalStateException("voice session start failed") },
             ),
         )
 

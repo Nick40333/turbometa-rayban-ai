@@ -169,7 +169,7 @@ class QuickVisionService : Service() {
         cleanup()
         scope.cancel()
 
-        // Broadcast completion so WakeWordService can release its busy gate.
+        // Keep the existing completion broadcast available to Quick Vision observers.
         broadcastStatus("finished")
         super.onDestroy()
     }

@@ -6,18 +6,22 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.BroadcastReceiver
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.smartview.glassai.MainActivity
 import com.smartview.glassai.R
+import com.smartview.glassai.alaya.AlayaConnectionState
+import com.smartview.glassai.alaya.AlayaGatewayClient
 import com.smartview.glassai.alaya.AlayaStreamingAsrClient
 import com.smartview.glassai.alaya.AsrResult
 import com.smartview.glassai.alaya.EncryptedAlayaConnectionStore
@@ -26,6 +30,24 @@ import com.smartview.glassai.audio.PhoneCaptureEvent
 import com.smartview.glassai.audio.PhoneCommandAsr
 import com.smartview.glassai.audio.PhoneWakeAndCommandCapture
 import com.smartview.glassai.audio.PhoneWakeDetector
+import com.smartview.glassai.services.tts.AndroidTtsEngineFactory
+import com.smartview.glassai.services.tts.HandlerTtsScheduler
+import com.smartview.glassai.services.tts.TtsCoordinator
+import com.smartview.glassai.services.tts.TtsEngineCandidate
+import com.smartview.glassai.services.tts.TtsEngineSelector
+import com.smartview.glassai.services.voice.AlayaConversationClient
+import com.smartview.glassai.services.voice.AlayaTaskTracker
+import com.smartview.glassai.services.voice.CoroutineAlayaTrackingRetryScheduler
+import com.smartview.glassai.services.voice.DataStoreAlayaTrackingQueueStore
+import com.smartview.glassai.services.voice.DataStoreVoiceShortcutStore
+import com.smartview.glassai.services.voice.ManagedVoiceSessionTts
+import com.smartview.glassai.services.voice.VoiceActionDispatcher
+import com.smartview.glassai.services.voice.VoiceSessionActionDispatcher
+import com.smartview.glassai.services.voice.VoiceSessionCapture
+import com.smartview.glassai.services.voice.VoiceSessionGateway
+import com.smartview.glassai.services.voice.VoiceSessionGate
+import com.smartview.glassai.services.voice.VoiceSessionRuntime
+import com.smartview.glassai.services.voice.VoiceSessionTracker
 import com.smartview.glassai.services.wakeword.SherpaWakeWordEngine
 import com.smartview.glassai.services.wakeword.WakeWord
 import com.smartview.glassai.services.wakeword.WakeWordEngine
@@ -35,31 +57,18 @@ import com.smartview.glassai.services.wakeword.WakeWordListeningStatus
 import com.smartview.glassai.services.wakeword.WAKE_WORD_ENABLED_KEY
 import com.smartview.glassai.services.wakeword.WAKE_WORD_PREFS_NAME
 import com.smartview.glassai.services.wakeword.WAKE_WORD_STATUS_KEY
+import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
-
-internal fun isTerminalQuickVisionStatus(status: String?): Boolean =
-    status == "finished" || status == "error"
-
-internal fun shouldPauseWakeAudioForQuickVisionStatus(status: String?): Boolean =
-    status == "started" || status == "streaming" || status == "analyzing" || status == "complete"
-
-internal fun releaseWakeWordGateForTerminalStatus(
-    gate: WakeWordGate,
-    status: String?,
-    onReleased: (String) -> Unit = {},
-): Boolean {
-    val terminalStatus = status ?: return false
-    if (!isTerminalQuickVisionStatus(terminalStatus)) return false
-    if (!gate.release()) return false
-    onReleased(terminalStatus)
-    return true
-}
 
 internal fun dispatchWakeWord(
     gate: WakeWordGate,
@@ -107,6 +116,8 @@ class WakeWordService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val CHANNEL_ID = "wake_word_channel"
         private const val DEBOUNCE_MS = 10_000L
+        private const val TTS_INITIALIZATION_TIMEOUT_MS = 10_000L
+        private const val TTS_UTTERANCE_TIMEOUT_MS = 30_000L
 
         const val ACTION_WAKE_WORD_DETECTED = "com.smartview.glassai.WAKE_WORD_DETECTED"
         const val EXTRA_WAKE_WORD = "wake_word"
@@ -125,27 +136,23 @@ class WakeWordService : Service() {
 
     private var engine: WakeWordEngine? = null
     private var capture: PhoneWakeAndCommandCapture? = null
-    @Volatile private var acceptedWake = false
-    private var receiverRegistered = false
+    private var captureEventsJob: Job? = null
+    private var captureListeningJob: Job? = null
+    private var gatewayStateJob: Job? = null
 
-    private val quickVisionStatusReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: android.content.Context?, intent: Intent?) {
-            val status = intent?.getStringExtra(QuickVisionService.EXTRA_STATUS)
-            capture?.setTtsSpeaking(shouldPauseWakeAudioForQuickVisionStatus(status))
-            releaseWakeWordGateForTerminalStatus(gate, status) { terminalStatus ->
-                acceptedWake = false
-                capture?.setTtsSpeaking(false)
-                Log.i(TAG, "Wake word gate released after Quick Vision status=$terminalStatus")
-            }
-        }
-    }
+    private lateinit var httpClient: OkHttpClient
+    private lateinit var connectionStore: EncryptedAlayaConnectionStore
+    private lateinit var alayaGateway: AlayaGatewayClient
+    private var commandAsrClient: AlayaStreamingAsrClient? = null
+    private lateinit var ttsCoordinator: TtsCoordinator
+    private lateinit var voiceRuntime: VoiceSessionRuntime
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        registerQuickVisionStatusReceiver()
+        initializeVoiceRuntime()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -162,76 +169,212 @@ class WakeWordService : Service() {
     }
 
     override fun onDestroy() {
+        if (::voiceRuntime.isInitialized) runBlocking { voiceRuntime.close() }
+        gatewayStateJob?.cancel()
+        gatewayStateJob = null
         stopListeningResources()
         publishListeningStatus(WakeWordListeningStatus.STOPPED)
-        unregisterQuickVisionStatusReceiver()
         serviceScope.cancel()
+        if (::httpClient.isInitialized) {
+            httpClient.connectionPool.evictAll()
+            httpClient.dispatcher.executorService.shutdown()
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 
-    private fun startWakeWordDetection(): Boolean = synchronized(lifecycleLock) {
-            if (listening) {
-                publishListeningStatus(WakeWordListeningStatus.LISTENING)
-                return@synchronized true
+    private fun initializeVoiceRuntime() {
+        httpClient = OkHttpClient()
+        connectionStore = EncryptedAlayaConnectionStore(this)
+        commandAsrClient = connectionStore.credentials()?.let { credentials ->
+            AlayaStreamingAsrClient(httpClient, credentials)
+        }
+        alayaGateway = AlayaGatewayClient(httpClient)
+        val conversation = AlayaConversationClient(alayaGateway)
+        val tracker = AlayaTaskTracker(
+            conversation = conversation,
+            queue = DataStoreAlayaTrackingQueueStore(this),
+            retryScheduler = CoroutineAlayaTrackingRetryScheduler(serviceScope),
+        )
+        initializeTts()
+
+        val capturePort = object : VoiceSessionCapture {
+            override fun beginCommandCapture() {
+                capture?.beginCommandCapture()
             }
 
-            publishListeningStatus(WakeWordListeningStatus.STARTING)
-
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                Log.e(TAG, "Microphone permission not granted")
-                publishListeningStatus(WakeWordListeningStatus.STOPPED)
-                stopSelf()
-                return@synchronized false
+            override fun finishCurrentCommand() {
+                capture?.finishCurrentCommand()
             }
 
-            var wakeWordEngine: WakeWordEngine? = null
-            try {
-                startForeground(NOTIFICATION_ID, createNotification())
+            override fun setTtsSpeaking(speaking: Boolean) {
+                capture?.setTtsSpeaking(speaking)
+            }
 
-                val initializedEngine = SherpaWakeWordEngine(assets)
-                wakeWordEngine = initializedEngine
-                Log.i(TAG, "Wake word engine initialized")
-                engine = initializedEngine
-                val commandCapture = PhoneWakeAndCommandCapture(
-                    microphone = AndroidPhoneMicrophone(this),
-                    wakeDetector = PhoneWakeDetector { samples -> initializedEngine.accept(samples) != null },
-                    asr = createCommandAsr(),
-                )
-                capture = commandCapture
-                listening = true
-                serviceScope.launch { collectCaptureEvents(commandCapture) }
-                serviceScope.launch { commandCapture.startListening() }
-                Log.i(TAG, "Single phone microphone wake/command pipeline started")
-                publishListeningStatus(WakeWordListeningStatus.LISTENING)
-                true
-            } catch (error: Exception) {
-                Log.e(TAG, "Failed to start wake word detection", error)
-                listening = false
-                if (engine === wakeWordEngine) engine = null
-                wakeWordEngine?.runCatching { close() }
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                publishListeningStatus(WakeWordListeningStatus.STOPPED)
-                stopSelf()
-                false
+            override fun close() {
+                capture?.stop()
             }
         }
+        val ttsPort = ManagedVoiceSessionTts(
+            enqueue = { text, terminal ->
+                ttsCoordinator.speakAndWait(text, Locale.SIMPLIFIED_CHINESE) { terminal() }
+            },
+            cancel = ttsCoordinator::cancelUtterance,
+            destroy = ttsCoordinator::destroy,
+        )
+        val trackerPort = object : VoiceSessionTracker {
+            override suspend fun track(event: com.smartview.glassai.services.voice.AlayaTrackingEvent) {
+                tracker.track(event)
+            }
+
+            override suspend fun replayPending() {
+                tracker.replayPending()
+            }
+        }
+        val sharedDispatcher = VoiceActionDispatcher.getInstance(applicationContext)
+        val dispatcherPort = VoiceSessionActionDispatcher { action, sessionId ->
+            sharedDispatcher.dispatch(action, sessionId)
+        }
+        val gatewayPort = object : VoiceSessionGateway {
+            override suspend fun connect() {
+                if (alayaGateway.state.value == AlayaConnectionState.READY) return
+                val credentials = connectionStore.credentials()
+                    ?: error("Alaya credentials are unavailable")
+                val localDeviceId = Settings.Secure.getString(
+                    contentResolver,
+                    Settings.Secure.ANDROID_ID,
+                ) ?: "turbometa-android"
+                alayaGateway.connect(credentials, localDeviceId)
+            }
+
+            override suspend fun close() {
+                alayaGateway.close()
+            }
+        }
+
+        voiceRuntime = VoiceSessionRuntime(
+            shortcutStore = DataStoreVoiceShortcutStore(this),
+            conversation = conversation,
+            tracker = trackerPort,
+            dispatcher = dispatcherPort,
+            gateway = gatewayPort,
+            capture = capturePort,
+            tts = ttsPort,
+            gate = VoiceSessionGate { gate.release() },
+        )
+        voiceRuntime.start()
+        gatewayStateJob = serviceScope.launch {
+            alayaGateway.state.collect(voiceRuntime::onGatewayState)
+        }
+    }
+
+    private fun initializeTts() {
+        val configuredDefault = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.TTS_DEFAULT_SYNTH,
+        )
+        val candidates = TtsEngineSelector.orderedCandidates(
+            configuredDefaultEngine = configuredDefault,
+            installedEngines = discoverTtsEngines(),
+        )
+        ttsCoordinator = TtsCoordinator(
+            candidates = candidates.map(TtsEngineCandidate::packageName),
+            factory = AndroidTtsEngineFactory(this),
+            scheduler = HandlerTtsScheduler(Handler(Looper.getMainLooper())),
+            systemPromptLocale = Locale.SIMPLIFIED_CHINESE,
+            outputLocale = Locale.SIMPLIFIED_CHINESE,
+            initTimeoutMs = TTS_INITIALIZATION_TIMEOUT_MS,
+            utteranceTimeoutMs = TTS_UTTERANCE_TIMEOUT_MS,
+            onUnavailable = {
+                Log.e(TAG, "No enabled TTS engine supports the voice-session locale")
+            },
+        )
+        ttsCoordinator.start()
+    }
+
+    private fun discoverTtsEngines(): List<TtsEngineCandidate> = packageManager
+        .queryIntentServices(
+            Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE),
+            PackageManager.MATCH_ALL,
+        )
+        .map { resolveInfo ->
+            val serviceInfo = resolveInfo.serviceInfo
+            TtsEngineCandidate(
+                packageName = serviceInfo.packageName,
+                enabled = serviceInfo.enabled && serviceInfo.applicationInfo.enabled,
+            )
+        }
+        .distinctBy(TtsEngineCandidate::packageName)
+
+    private fun startWakeWordDetection(): Boolean = synchronized(lifecycleLock) {
+        if (listening) {
+            publishListeningStatus(WakeWordListeningStatus.LISTENING)
+            return@synchronized true
+        }
+
+        publishListeningStatus(WakeWordListeningStatus.STARTING)
+
+        if (
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.e(TAG, "Microphone permission not granted")
+            publishListeningStatus(WakeWordListeningStatus.STOPPED)
+            stopSelf()
+            return@synchronized false
+        }
+
+        var wakeWordEngine: WakeWordEngine? = null
+        try {
+            startForeground(NOTIFICATION_ID, createNotification())
+
+            val initializedEngine = SherpaWakeWordEngine(assets)
+            wakeWordEngine = initializedEngine
+            Log.i(TAG, "Wake word engine initialized")
+            engine = initializedEngine
+            val commandCapture = PhoneWakeAndCommandCapture(
+                microphone = AndroidPhoneMicrophone(this),
+                wakeDetector = PhoneWakeDetector { samples -> initializedEngine.accept(samples) != null },
+                asr = createCommandAsr(),
+            )
+            capture = commandCapture
+            listening = true
+            captureEventsJob = serviceScope.launch { collectCaptureEvents(commandCapture) }
+            captureListeningJob = serviceScope.launch { commandCapture.startListening() }
+            Log.i(TAG, "Single phone microphone wake/command pipeline started")
+            publishListeningStatus(WakeWordListeningStatus.LISTENING)
+            true
+        } catch (error: Exception) {
+            Log.e(TAG, "Failed to start wake word detection", error)
+            listening = false
+            if (engine === wakeWordEngine) engine = null
+            wakeWordEngine?.runCatching { close() }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            publishListeningStatus(WakeWordListeningStatus.STOPPED)
+            stopSelf()
+            false
+        }
+    }
 
     private suspend fun collectCaptureEvents(commandCapture: PhoneWakeAndCommandCapture) {
         commandCapture.events.collect { event ->
             when (event) {
                 PhoneCaptureEvent.WakeDetected -> {
-                    acceptedWake = gate.tryAcquireWithDecision(SystemClock.elapsedRealtime()) == WakeWordGateDecision.ACCEPTED
-                    if (acceptedWake) sendBroadcast(
-                        Intent(ACTION_WAKE_WORD_DETECTED)
-                            .putExtra(EXTRA_WAKE_WORD, WakeWord.XIAO_LE.name)
-                            .setPackage(packageName),
-                    )
+                    val accepted = gate.tryAcquireWithDecision(SystemClock.elapsedRealtime()) ==
+                        WakeWordGateDecision.ACCEPTED
+                    if (accepted) {
+                        sendBroadcast(
+                            Intent(ACTION_WAKE_WORD_DETECTED)
+                                .putExtra(EXTRA_WAKE_WORD, WakeWord.XIAO_LE.name)
+                                .setPackage(packageName),
+                        )
+                        voiceRuntime.onWake(UUID.randomUUID().toString())
+                    } else {
+                        commandCapture.finishCurrentCommand()
+                    }
                 }
-                is PhoneCaptureEvent.CommandFinal -> if (acceptedWake) dispatchQuickVision(event.text)
-                PhoneCaptureEvent.NoSpeech -> if (acceptedWake) dispatchQuickVision("看看这是什么")
+                is PhoneCaptureEvent.CommandFinal -> voiceRuntime.onCommand(event.text)
+                PhoneCaptureEvent.NoSpeech -> voiceRuntime.onNoSpeech()
                 PhoneCaptureEvent.PhoneMicrophoneUnavailable -> {
                     Log.e(TAG, "Phone microphone unavailable")
                     publishListeningStatus(WakeWordListeningStatus.STOPPED)
@@ -241,25 +384,13 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun dispatchQuickVision(utterance: String) {
-        val quickVisionIntent = Intent(this, QuickVisionService::class.java).apply {
-            action = QuickVisionService.ACTION_CAPTURE_AND_ANALYZE
-            putExtra(QuickVisionService.EXTRA_UTTERANCE, utterance)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(quickVisionIntent)
-        else startService(quickVisionIntent)
-    }
-
     private fun createCommandAsr(): PhoneCommandAsr = PhoneCommandAsr { pcm: Flow<ByteArray>, sessionId: String ->
-        val credentials = EncryptedAlayaConnectionStore(this).credentials()
-            ?: return@PhoneCommandAsr AsrResult("")
-        AlayaStreamingAsrClient(OkHttpClient(), credentials).transcribe(pcm, sessionId)
+        commandAsrClient?.transcribe(pcm, sessionId) ?: AsrResult("")
     }
 
     private fun stopWakeWordDetection() {
         stopListeningResources()
         publishListeningStatus(WakeWordListeningStatus.STOPPED)
-        unregisterQuickVisionStatusReceiver()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -267,27 +398,15 @@ class WakeWordService : Service() {
     private fun stopListeningResources() {
         synchronized(lifecycleLock) {
             listening = false
+            captureEventsJob?.cancel()
+            captureEventsJob = null
+            captureListeningJob?.cancel()
+            captureListeningJob = null
             capture?.stop()
             capture = null
             engine?.runCatching { close() }
             engine = null
         }
-    }
-
-    private fun registerQuickVisionStatusReceiver() {
-        val filter = IntentFilter(QuickVisionService.ACTION_QUICK_VISION_STATUS)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(quickVisionStatusReceiver, filter, RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(quickVisionStatusReceiver, filter)
-        }
-        receiverRegistered = true
-    }
-
-    private fun unregisterQuickVisionStatusReceiver() {
-        if (!receiverRegistered) return
-        unregisterReceiver(quickVisionStatusReceiver)
-        receiverRegistered = false
     }
 
     private fun publishListeningStatus(
@@ -337,7 +456,7 @@ class WakeWordService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Quick Vision Active")
+            .setContentTitle("Voice Assistant Active")
             .setContentText("Listening for 小乐")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(contentIntent)

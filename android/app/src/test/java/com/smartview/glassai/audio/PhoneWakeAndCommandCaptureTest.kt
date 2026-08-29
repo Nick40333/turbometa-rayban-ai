@@ -1,12 +1,14 @@
 package com.smartview.glassai.audio
 
 import com.smartview.glassai.alaya.AsrResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -48,16 +50,78 @@ class PhoneWakeAndCommandCaptureTest {
     @Test fun `tts pauses samples and listening resumes afterwards`() = runBlocking {
         lateinit var capture: PhoneWakeAndCommandCapture
         val microphone = CallbackMicrophone {
+            capture.beginCommandCapture()
             capture.setTtsSpeaking(true)
             emit(shortArrayOf(20_000))
+            emit(shortArrayOf(0))
             capture.setTtsSpeaking(false)
             emit(shortArrayOf(20_000))
+            emit(shortArrayOf(0))
         }
         val detector = FakeWakeDetector()
-        capture = PhoneWakeAndCommandCapture(microphone, detector, FakeAsr())
+        val asr = FakeAsr()
+        capture = PhoneWakeAndCommandCapture(
+            microphone,
+            detector,
+            asr,
+            trailingSilenceSamples = 1,
+        )
         capture.startListening()
         capture.stop()
+        assertEquals(1, asr.transcriptionCount)
+        assertEquals(0, detector.acceptCount)
+    }
+
+    @Test fun `a second command is emitted only after explicit rearm`() = runBlocking {
+        lateinit var capture: PhoneWakeAndCommandCapture
+        val asr = FakeAsr()
+        var transcriptionCountBeforeRearm = -1
+        val microphone = CallbackMicrophone {
+            capture.onWakeDetected()
+            emit(shortArrayOf(20_000))
+            emit(shortArrayOf(0))
+
+            emit(shortArrayOf(20_000))
+            emit(shortArrayOf(0))
+            transcriptionCountBeforeRearm = asr.transcriptionCount
+
+            capture.beginCommandCapture()
+            emit(shortArrayOf(20_000))
+            emit(shortArrayOf(0))
+        }
+        capture = PhoneWakeAndCommandCapture(
+            microphone,
+            FakeWakeDetector(),
+            asr,
+            trailingSilenceSamples = 1,
+        )
+        val events = async { capture.events.toList(mutableListOf()) }
+
+        capture.startListening()
+        capture.stop()
+
+        assertEquals(1, transcriptionCountBeforeRearm)
+        assertEquals(2, asr.transcriptionCount)
+        assertEquals(2, events.await().count { it is PhoneCaptureEvent.CommandFinal })
+    }
+
+    @Test fun `finishing current command returns pipeline to wake detection`() = runBlocking {
+        lateinit var capture: PhoneWakeAndCommandCapture
+        val detector = FakeWakeDetector()
+        val asr = FakeAsr()
+        val microphone = CallbackMicrophone {
+            capture.beginCommandCapture()
+            capture.finishCurrentCommand()
+            emit(shortArrayOf(20_000))
+        }
+        capture = PhoneWakeAndCommandCapture(microphone, detector, asr)
+
+        capture.startListening()
+        capture.stop()
+
+        assertEquals(0, asr.transcriptionCount)
         assertEquals(1, detector.acceptCount)
+        assertFalse(capture.isCapturingCommand)
     }
 
     @Test fun `recorder failure emits unavailable`() = runBlocking {
@@ -66,6 +130,17 @@ class PhoneWakeAndCommandCaptureTest {
         capture.startListening()
         capture.stop()
         assertTrue(events.await().single() is PhoneCaptureEvent.PhoneMicrophoneUnavailable)
+    }
+
+    @Test fun `capture cancellation is not reported as microphone failure`() = runBlocking {
+        val capture = PhoneWakeAndCommandCapture(CancelledMicrophone(), FakeWakeDetector(), FakeAsr())
+        val events = async { capture.events.toList(mutableListOf()) }
+
+        val result = runCatching { capture.startListening() }
+        capture.stop()
+
+        assertTrue(result.exceptionOrNull() is CancellationException)
+        assertTrue(events.await().isEmpty())
     }
 
     private class FakeMicrophone(
@@ -88,15 +163,23 @@ class PhoneWakeAndCommandCaptureTest {
         override fun frames(): Flow<ShortArray> = flow { error("recorder failed") }
     }
 
+    private class CancelledMicrophone : PhoneMicrophone {
+        override val permissionGranted = true
+        override fun frames(): Flow<ShortArray> = flow { throw CancellationException("stopped") }
+    }
+
     private class FakeWakeDetector(private val triggerOnCall: Int = Int.MAX_VALUE) : PhoneWakeDetector {
         var acceptCount = 0
         override fun accept(samples: FloatArray): Boolean = ++acceptCount == triggerOnCall
     }
 
     private class FakeAsr : PhoneCommandAsr {
+        var transcriptionCount = 0
+
         override suspend fun transcribe(pcm: Flow<ByteArray>, sessionId: String): AsrResult {
             pcm.toList()
-            return AsrResult("看看这是什么")
+            transcriptionCount++
+            return AsrResult("command-$transcriptionCount")
         }
     }
 }
