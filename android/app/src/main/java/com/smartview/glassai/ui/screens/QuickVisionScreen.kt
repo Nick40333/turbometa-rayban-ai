@@ -28,6 +28,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.smartview.glassai.R
+import com.smartview.glassai.ui.navigation.VoiceActionRouteTestTags
+import com.smartview.glassai.ui.navigation.voiceActionRouteTestTag
 import com.smartview.glassai.data.QuickVisionStorage
 import com.smartview.glassai.managers.APIProviderManager
 import com.smartview.glassai.managers.QuickVisionModeManager
@@ -296,6 +298,7 @@ fun QuickVisionScreen(
 
     // UI
     Scaffold(
+        modifier = Modifier.voiceActionRouteTestTag(VoiceActionRouteTestTags.QUICK_VISION),
         topBar = {
             TopAppBar(
                 title = {

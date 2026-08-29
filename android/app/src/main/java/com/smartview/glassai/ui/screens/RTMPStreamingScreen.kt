@@ -35,6 +35,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.meta.wearable.dat.camera.types.StreamSessionState
 import com.smartview.glassai.R
+import com.smartview.glassai.ui.navigation.VoiceActionRouteTestTags
+import com.smartview.glassai.ui.navigation.voiceActionRouteTestTag
 import com.smartview.glassai.ui.theme.AppRadius
 import com.smartview.glassai.ui.theme.AppSpacing
 import com.smartview.glassai.viewmodels.RTMPStreamingViewModel
@@ -69,6 +71,7 @@ fun RTMPStreamingScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .voiceActionRouteTestTag(VoiceActionRouteTestTags.RTMP_STREAM)
             .background(Color.Black)
             .pointerInput(Unit) {
                 detectTapGestures { showUI = !showUI }

@@ -19,6 +19,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.smartview.glassai.R
+import com.smartview.glassai.ui.navigation.VoiceActionRouteTestTags
+import com.smartview.glassai.ui.navigation.voiceActionRouteTestTag
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -26,6 +28,7 @@ fun WordLearnComingSoonScreen(
     onBackClick: () -> Unit,
 ) {
     Scaffold(
+        modifier = Modifier.voiceActionRouteTestTag(VoiceActionRouteTestTags.WORD_LEARN),
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.word_learn_title)) },

@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Alaya voice command routing
-- Added verification coverage for package-scoped safe voice-action navigation across Quick Vision, Live AI, LeanEat, WordLearn, and Live Stream; Live Stream is explicitly kept separate from RTMP Stream.
+- Added verification coverage for package-scoped safe voice-action navigation across Quick Vision, Live AI, LeanEat, WordLearn, and Live Stream. The instrumentation path grants runtime permissions before launch and waits on unique Compose route-root tags; Live Stream is explicitly kept separate from the RTMP root.
 - Added an OPPO Reno8 5G acceptance matrix covering foreground/background routing, lock deferral, session lifecycle, offline replay, provider fallback, and wake-word measurements.
 
 ### Known limitation

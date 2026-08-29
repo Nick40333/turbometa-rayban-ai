@@ -37,6 +37,8 @@ import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.smartview.glassai.R
+import com.smartview.glassai.ui.navigation.VoiceActionRouteTestTags
+import com.smartview.glassai.ui.navigation.voiceActionRouteTestTag
 import com.smartview.glassai.ui.theme.*
 import com.smartview.glassai.utils.APIKeyManager
 import com.smartview.glassai.viewmodels.WearablesViewModel
@@ -221,6 +223,7 @@ fun HomeScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .voiceActionRouteTestTag(VoiceActionRouteTestTags.HOME)
             .background(
                 Brush.linearGradient(
                     colors = listOf(

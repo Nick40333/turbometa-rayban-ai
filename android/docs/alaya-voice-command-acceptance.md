@@ -18,8 +18,8 @@ that the check has not been performed.
 | Wake-word asset integrity | `gradlew.bat verifyWakeWordAssets` | **Automatic PASS** | Included in the final clean Gradle run; task completed successfully. |
 | JVM regression suite | `gradlew.bat testDebugUnitTest` | **Automatic PASS** | Included in the final clean Gradle run; task completed successfully. |
 | Debug APK | `gradlew.bat assembleDebug` | **Automatic PASS** | Included in the final clean Gradle run; task completed successfully. |
-| AndroidTest APK compilation | `gradlew.bat :app:assembleDebugAndroidTest` | **Automatic PASS** | The instrumentation APK, including `VoiceActionNavigationInstrumentedTest`, assembled successfully. |
-| Safe-action navigation instrumentation | `VoiceActionNavigationInstrumentedTest` sends a package-scoped `EXECUTE_VOICE_ACTION` broadcast for every enum action, then waits for the expected accessible UI text. | Pending device | Run through `connectedDebugAndroidTest`; it also asserts that `LIVE_STREAM` never shows the RTMP stream destination. |
+| AndroidTest APK compilation | `gradlew.bat :app:assembleDebugAndroidTest` | **Automatic PASS** | The instrumentation APK, including `VoiceActionNavigationInstrumentedTest`, assembled successfully after unique route-root tag coverage was added. |
+| Safe-action navigation instrumentation | Before every fresh Activity launch, the test grants required runtime permissions, then waits for the Home and non-exported receiver-ready tags. It broadcasts each safe enum action and waits for that action's unique root tag. | Pending device | Run through `connectedDebugAndroidTest`; `LIVE_STREAM` must expose its own tag while the unique RTMP root tag remains absent. |
 
 ## Device gate
 

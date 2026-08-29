@@ -80,6 +80,7 @@ fun TurboMetaNavigation(
             }
         }
     }
+    var voiceActionReceiverReady by remember { mutableStateOf(false) }
 
     DisposableEffect(context, lifecycleOwner, wakeWordNavigationController) {
         val receiver = object : BroadcastReceiver() {
@@ -100,6 +101,7 @@ fun TurboMetaNavigation(
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         wakeWordNavigationController.activate()
+        voiceActionReceiverReady = true
         val lifecycleObserver = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> wakeWordNavigationController.onResume()
@@ -167,7 +169,15 @@ fun TurboMetaNavigation(
         NavHost(
             navController = navController,
             startDestination = Screen.Home.route,
-            modifier = Modifier.padding(paddingValues)
+            modifier = Modifier
+                .padding(paddingValues)
+                .then(
+                    if (voiceActionReceiverReady) {
+                        Modifier.voiceActionRouteTestTag(VoiceActionRouteTestTags.RECEIVER_READY)
+                    } else {
+                        Modifier
+                    },
+                )
         ) {
             composable(Screen.Home.route) {
                 HomeScreen(
