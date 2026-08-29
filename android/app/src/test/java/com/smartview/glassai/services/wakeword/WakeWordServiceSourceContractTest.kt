@@ -50,6 +50,50 @@ class WakeWordServiceSourceContractTest {
         assertTrue(serviceSource.contains("voiceRuntime.close()"))
     }
 
+    @Test
+    fun `foreground promotion precedes every heavyweight initialization on sticky start`() {
+        val serviceSource = serviceSource()
+        val onStart = serviceSource.indexOf("override fun onStartCommand")
+        val foreground = serviceSource.indexOf("startForeground(NOTIFICATION_ID, createNotification())", onStart)
+        val runtimeInitialization = serviceSource.indexOf("initializeVoiceRuntime()", onStart)
+        val sherpaInitialization = serviceSource.indexOf("SherpaWakeWordEngine(assets)", onStart)
+        val onCreate = serviceSource.substring(
+            serviceSource.indexOf("override fun onCreate()"),
+            onStart,
+        )
+
+        assertTrue(foreground > onStart)
+        assertTrue(runtimeInitialization > foreground)
+        assertTrue(sherpaInitialization > runtimeInitialization)
+        assertFalse(onCreate.contains("initializeVoiceRuntime()"))
+        assertTrue(serviceSource.contains("return if (started) START_STICKY else START_NOT_STICKY"))
+    }
+
+    @Test
+    fun `destroy joins detached jobs before isolated resource cleanup and always calls super`() {
+        val serviceSource = serviceSource()
+        val onDestroy = serviceSource.substring(
+            serviceSource.indexOf("override fun onDestroy()"),
+            serviceSource.indexOf("private fun initializeVoiceRuntime()"),
+        )
+
+        assertTrue(onDestroy.contains("pipelineLifecycle.stop"))
+        assertTrue(onDestroy.contains("serviceJob"))
+        assertTrue(onDestroy.contains("runCatching"))
+        assertTrue(onDestroy.contains("finally"))
+        assertTrue(onDestroy.contains("super.onDestroy()"))
+    }
+
+    @Test
+    fun `asr and gateway obtain credentials at operation time`() {
+        val serviceSource = serviceSource()
+
+        assertFalse(serviceSource.contains("commandAsrClient"))
+        assertTrue(serviceSource.contains("CredentialRefreshingPhoneCommandAsr"))
+        assertTrue(serviceSource.contains("CredentialRefreshingVoiceSessionGateway"))
+        assertTrue(serviceSource.contains("connectionStore::credentials"))
+    }
+
     private fun serviceSource(): String = File(
         findAndroidRoot(),
         "app/src/main/java/com/smartview/glassai/services/WakeWordService.kt",

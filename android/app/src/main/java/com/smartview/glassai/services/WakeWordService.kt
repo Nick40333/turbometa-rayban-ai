@@ -23,9 +23,9 @@ import com.smartview.glassai.R
 import com.smartview.glassai.alaya.AlayaConnectionState
 import com.smartview.glassai.alaya.AlayaGatewayClient
 import com.smartview.glassai.alaya.AlayaStreamingAsrClient
-import com.smartview.glassai.alaya.AsrResult
 import com.smartview.glassai.alaya.EncryptedAlayaConnectionStore
 import com.smartview.glassai.audio.AndroidPhoneMicrophone
+import com.smartview.glassai.audio.CredentialRefreshingPhoneCommandAsr
 import com.smartview.glassai.audio.PhoneCaptureEvent
 import com.smartview.glassai.audio.PhoneCommandAsr
 import com.smartview.glassai.audio.PhoneWakeAndCommandCapture
@@ -38,17 +38,19 @@ import com.smartview.glassai.services.tts.TtsEngineSelector
 import com.smartview.glassai.services.voice.AlayaConversationClient
 import com.smartview.glassai.services.voice.AlayaTaskTracker
 import com.smartview.glassai.services.voice.CoroutineAlayaTrackingRetryScheduler
+import com.smartview.glassai.services.voice.CredentialRefreshingVoiceSessionGateway
 import com.smartview.glassai.services.voice.DataStoreAlayaTrackingQueueStore
 import com.smartview.glassai.services.voice.DataStoreVoiceShortcutStore
 import com.smartview.glassai.services.voice.ManagedVoiceSessionTts
 import com.smartview.glassai.services.voice.VoiceActionDispatcher
 import com.smartview.glassai.services.voice.VoiceSessionActionDispatcher
 import com.smartview.glassai.services.voice.VoiceSessionCapture
-import com.smartview.glassai.services.voice.VoiceSessionGateway
 import com.smartview.glassai.services.voice.VoiceSessionGate
 import com.smartview.glassai.services.voice.VoiceSessionRuntime
 import com.smartview.glassai.services.voice.VoiceSessionTracker
 import com.smartview.glassai.services.wakeword.SherpaWakeWordEngine
+import com.smartview.glassai.services.wakeword.DetachedVoicePipeline
+import com.smartview.glassai.services.wakeword.VoicePipelineLifecycle
 import com.smartview.glassai.services.wakeword.WakeWord
 import com.smartview.glassai.services.wakeword.WakeWordEngine
 import com.smartview.glassai.services.wakeword.WakeWordGate
@@ -63,8 +65,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -129,7 +129,9 @@ class WakeWordService : Service() {
 
     private val gate = WakeWordGate(DEBOUNCE_MS)
     private val lifecycleLock = Any()
-    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val pipelineLifecycle = VoicePipelineLifecycle()
+    private val serviceJob = SupervisorJob()
+    private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
 
     @Volatile
     private var listening = false
@@ -143,7 +145,6 @@ class WakeWordService : Service() {
     private lateinit var httpClient: OkHttpClient
     private lateinit var connectionStore: EncryptedAlayaConnectionStore
     private lateinit var alayaGateway: AlayaGatewayClient
-    private var commandAsrClient: AlayaStreamingAsrClient? = null
     private lateinit var ttsCoordinator: TtsCoordinator
     private lateinit var voiceRuntime: VoiceSessionRuntime
 
@@ -152,7 +153,6 @@ class WakeWordService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        initializeVoiceRuntime()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -165,30 +165,51 @@ class WakeWordService : Service() {
             return START_NOT_STICKY
         }
 
-        return if (startWakeWordDetection()) START_STICKY else START_NOT_STICKY
+        startForeground(NOTIFICATION_ID, createNotification())
+        val started = try {
+            if (!::voiceRuntime.isInitialized) initializeVoiceRuntime()
+            runBlocking { pipelineLifecycle.start(::startWakeWordDetection) }
+        } catch (error: Exception) {
+            Log.e(TAG, "Failed to initialize wake word service", error)
+            publishListeningStatus(WakeWordListeningStatus.STOPPED)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            false
+        }
+        return if (started) START_STICKY else START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        if (::voiceRuntime.isInitialized) runBlocking { voiceRuntime.close() }
-        gatewayStateJob?.cancel()
-        gatewayStateJob = null
-        stopListeningResources()
-        publishListeningStatus(WakeWordListeningStatus.STOPPED)
-        serviceScope.cancel()
-        if (::httpClient.isInitialized) {
-            httpClient.connectionPool.evictAll()
-            httpClient.dispatcher.executorService.shutdown()
+        try {
+            runCatching {
+                runBlocking {
+                    runCatching {
+                        pipelineLifecycle.stop {
+                            detachVoicePipeline(includeServiceJobs = true, rootJob = serviceJob)
+                        }
+                    }
+                    if (::voiceRuntime.isInitialized) {
+                        runCatching { voiceRuntime.close() }
+                    } else {
+                        runCatching { if (::alayaGateway.isInitialized) alayaGateway.close() }
+                        runCatching { if (::ttsCoordinator.isInitialized) ttsCoordinator.destroy() }
+                    }
+                }
+            }
+            runCatching { publishListeningStatus(WakeWordListeningStatus.STOPPED) }
+            if (::httpClient.isInitialized) {
+                runCatching { httpClient.connectionPool.evictAll() }
+                runCatching { httpClient.dispatcher.executorService.shutdown() }
+            }
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        } finally {
+            super.onDestroy()
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        super.onDestroy()
     }
 
     private fun initializeVoiceRuntime() {
         httpClient = OkHttpClient()
         connectionStore = EncryptedAlayaConnectionStore(this)
-        commandAsrClient = connectionStore.credentials()?.let { credentials ->
-            AlayaStreamingAsrClient(httpClient, credentials)
-        }
         alayaGateway = AlayaGatewayClient(httpClient)
         val conversation = AlayaConversationClient(alayaGateway)
         val tracker = AlayaTaskTracker(
@@ -199,16 +220,16 @@ class WakeWordService : Service() {
         initializeTts()
 
         val capturePort = object : VoiceSessionCapture {
-            override fun beginCommandCapture() {
-                capture?.beginCommandCapture()
+            override fun pauseForTts() {
+                capture?.pauseForTts()
+            }
+
+            override fun resumeCommandCapture() {
+                capture?.resumeCommandCapture()
             }
 
             override fun finishCurrentCommand() {
                 capture?.finishCurrentCommand()
-            }
-
-            override fun setTtsSpeaking(speaking: Boolean) {
-                capture?.setTtsSpeaking(speaking)
             }
 
             override fun close() {
@@ -235,22 +256,18 @@ class WakeWordService : Service() {
         val dispatcherPort = VoiceSessionActionDispatcher { action, sessionId ->
             sharedDispatcher.dispatch(action, sessionId)
         }
-        val gatewayPort = object : VoiceSessionGateway {
-            override suspend fun connect() {
-                if (alayaGateway.state.value == AlayaConnectionState.READY) return
-                val credentials = connectionStore.credentials()
-                    ?: error("Alaya credentials are unavailable")
+        val gatewayPort = CredentialRefreshingVoiceSessionGateway(
+            credentials = connectionStore::credentials,
+            isReady = { alayaGateway.state.value == AlayaConnectionState.READY },
+            connectWith = { credentials ->
                 val localDeviceId = Settings.Secure.getString(
                     contentResolver,
                     Settings.Secure.ANDROID_ID,
                 ) ?: "turbometa-android"
                 alayaGateway.connect(credentials, localDeviceId)
-            }
-
-            override suspend fun close() {
-                alayaGateway.close()
-            }
-        }
+            },
+            closeWith = alayaGateway::close,
+        )
 
         voiceRuntime = VoiceSessionRuntime(
             shortcutStore = DataStoreVoiceShortcutStore(this),
@@ -326,8 +343,6 @@ class WakeWordService : Service() {
 
         var wakeWordEngine: WakeWordEngine? = null
         try {
-            startForeground(NOTIFICATION_ID, createNotification())
-
             val initializedEngine = SherpaWakeWordEngine(assets)
             wakeWordEngine = initializedEngine
             Log.i(TAG, "Wake word engine initialized")
@@ -384,30 +399,51 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun createCommandAsr(): PhoneCommandAsr = PhoneCommandAsr { pcm: Flow<ByteArray>, sessionId: String ->
-        commandAsrClient?.transcribe(pcm, sessionId) ?: AsrResult("")
-    }
+    private fun createCommandAsr(): PhoneCommandAsr = CredentialRefreshingPhoneCommandAsr(
+        credentials = connectionStore::credentials,
+        transcribeWith = { credentials, pcm, sessionId ->
+            AlayaStreamingAsrClient(httpClient, credentials).transcribe(pcm, sessionId)
+        },
+    )
 
     private fun stopWakeWordDetection() {
-        stopListeningResources()
+        runBlocking {
+            pipelineLifecycle.stop { detachVoicePipeline(includeServiceJobs = false) }
+        }
         publishListeningStatus(WakeWordListeningStatus.STOPPED)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun stopListeningResources() {
+    private fun detachVoicePipeline(
+        includeServiceJobs: Boolean,
+        rootJob: Job? = null,
+    ): DetachedVoicePipeline =
         synchronized(lifecycleLock) {
             listening = false
-            captureEventsJob?.cancel()
+            val detachedCapture = capture
+            val detachedEngine = engine
+            val jobs = buildList {
+                captureEventsJob?.let(::add)
+                captureListeningJob?.let(::add)
+                if (includeServiceJobs) {
+                    gatewayStateJob?.let(::add)
+                    rootJob?.let(::add)
+                }
+            }
             captureEventsJob = null
-            captureListeningJob?.cancel()
             captureListeningJob = null
-            capture?.stop()
+            if (includeServiceJobs) gatewayStateJob = null
             capture = null
-            engine?.runCatching { close() }
             engine = null
+            DetachedVoicePipeline(
+                jobs = jobs,
+                closeActions = listOf(
+                    { detachedCapture?.stop() },
+                    { detachedEngine?.close() },
+                ),
+            )
         }
-    }
 
     private fun publishListeningStatus(
         status: WakeWordListeningStatus,

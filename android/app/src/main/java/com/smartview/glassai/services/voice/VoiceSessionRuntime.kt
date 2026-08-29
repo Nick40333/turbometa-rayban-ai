@@ -1,6 +1,7 @@
 package com.smartview.glassai.services.voice
 
 import com.smartview.glassai.alaya.AlayaConnectionState
+import com.smartview.glassai.alaya.AlayaCredentials
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -18,9 +19,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 interface VoiceSessionCapture {
-    fun beginCommandCapture()
+    fun pauseForTts()
+    fun resumeCommandCapture()
     fun finishCurrentCommand()
-    fun setTtsSpeaking(speaking: Boolean)
     fun close()
 }
 
@@ -71,8 +72,8 @@ class ManagedVoiceSessionTts(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        cancelCurrent()
-        destroy()
+        activeUtterance.set(null)
+        runCatching(destroy)
     }
 }
 
@@ -82,7 +83,7 @@ interface VoiceSessionTracker {
 }
 
 fun interface VoiceSessionActionDispatcher {
-    fun dispatch(action: VoiceActionId, sessionId: String)
+    fun dispatch(action: VoiceActionId, sessionId: String): DispatchResult
 }
 
 fun interface VoiceSessionGate {
@@ -92,6 +93,28 @@ fun interface VoiceSessionGate {
 interface VoiceSessionGateway {
     suspend fun connect()
     suspend fun close()
+}
+
+class CredentialRefreshingVoiceSessionGateway(
+    private val credentials: () -> AlayaCredentials?,
+    private val isReady: () -> Boolean = { false },
+    private val connectWith: suspend (AlayaCredentials) -> Unit,
+    private val closeWith: suspend () -> Unit,
+) : VoiceSessionGateway {
+    private val connectionMutex = Mutex()
+    private var connectedCredentials: AlayaCredentials? = null
+
+    override suspend fun connect() = connectionMutex.withLock {
+        val snapshot = credentials() ?: error("Alaya credentials are unavailable")
+        if (isReady() && connectedCredentials == snapshot) return@withLock
+        connectWith(snapshot)
+        connectedCredentials = snapshot
+    }
+
+    override suspend fun close() = connectionMutex.withLock {
+        connectedCredentials = null
+        closeWith()
+    }
 }
 
 fun interface VoiceTrackingEventIdFactory {
@@ -177,10 +200,9 @@ class VoiceSessionRuntime(
     suspend fun onNoSpeech() {
         effectMutex.withLock {
             if (closed.get() || coordinator.state == VoiceSessionState.IDLE) return
-            capture.finishCurrentCommand()
             if (noSpeechRetries == 0) {
                 noSpeechRetries = 1
-                capture.beginCommandCapture()
+                capture.resumeCommandCapture()
             } else {
                 applyEventLocked(VoiceSessionEvent.TimeoutElapsed)
             }
@@ -216,13 +238,12 @@ class VoiceSessionRuntime(
             conversationJob = null
             ttsInFlight = false
             terminalSpeechEndsSession = false
-            tts.cancelCurrent()
-            restoreWakeAudioLocked()
         }
-        supervisorJob.cancelAndJoin()
+        runCatching { supervisorJob.cancelAndJoin() }
+        runCatching { tts.close() }
+        effectMutex.withLock { restoreWakeAudioLocked() }
         runCatching { gateway.close() }
-        tts.close()
-        capture.close()
+        runCatching { capture.close() }
     }
 
     private suspend fun applyEventLocked(event: VoiceSessionEvent) {
@@ -234,7 +255,7 @@ class VoiceSessionRuntime(
             is VoiceSessionEffect.ConnectToAlaya -> connectAsync()
             is VoiceSessionEffect.StartCommandCapture -> {
                 noSpeechRetries = 0
-                capture.beginCommandCapture()
+                capture.resumeCommandCapture()
             }
             is VoiceSessionEffect.SendToAlaya -> sendToAlayaAsync(effect)
             is VoiceSessionEffect.ExecuteShortcut -> executeShortcut(effect)
@@ -283,19 +304,31 @@ class VoiceSessionRuntime(
     }
 
     private fun executeShortcut(effect: VoiceSessionEffect.ExecuteShortcut) {
-        launchTracking(effect, TrackingPhase.REQUESTED, "requested")
-        try {
+        val result = try {
             dispatcher.dispatch(effect.action, effect.sessionId)
-            launchTracking(effect, TrackingPhase.STARTED, "started")
         } catch (error: RuntimeException) {
-            launchTracking(effect, TrackingPhase.FAILED, error.javaClass.simpleName)
+            null
         }
-        dispatchEventAsync(VoiceSessionEvent.ActionCompleted)
+        val events = trackingEventsFor(effect, result)
+        scope.launch {
+            events.forEach { trackingEvent ->
+                try {
+                    tracker.track(trackingEvent)
+                } catch (error: Throwable) {
+                    if (error is CancellationException) throw error
+                }
+            }
+        }
+        val terminal = if (result == DispatchResult.ActivityLaunchRequested) {
+            VoiceSessionEvent.ActionCompleted
+        } else {
+            VoiceSessionEvent.TimeoutElapsed
+        }
+        dispatchEventAsync(terminal)
     }
 
     private fun speak(text: String) {
-        capture.finishCurrentCommand()
-        capture.setTtsSpeaking(true)
+        capture.pauseForTts()
         ttsInFlight = true
         terminalSpeechEndsSession = coordinator.state == VoiceSessionState.ENDING
         val terminalDelivered = AtomicBoolean()
@@ -304,7 +337,6 @@ class VoiceSessionRuntime(
                 scope.launch {
                     effectMutex.withLock {
                         ttsInFlight = false
-                        capture.setTtsSpeaking(false)
                         val shouldEndSession = terminalSpeechEndsSession
                         terminalSpeechEndsSession = false
                         if (!closed.get() && shouldEndSession) {
@@ -346,39 +378,70 @@ class VoiceSessionRuntime(
         conversationJob = null
         ttsInFlight = false
         terminalSpeechEndsSession = false
-        tts.cancelCurrent()
+        runCatching { tts.cancelCurrent() }
         restoreWakeAudioLocked()
         applyEventLocked(VoiceSessionEvent.CleanupCompleted)
     }
 
     private fun restoreWakeAudioLocked() {
-        capture.setTtsSpeaking(false)
-        capture.finishCurrentCommand()
+        runCatching { capture.finishCurrentCommand() }
         if (gateHeld) {
             gateHeld = false
-            gate.release()
+            runCatching { gate.release() }
         }
     }
 
-    private fun launchTracking(
+    private fun trackingEventsFor(
         effect: VoiceSessionEffect.ExecuteShortcut,
-        phase: TrackingPhase,
-        summary: String,
-    ) {
-        val trackingEvent = AlayaTrackingEvent(
-            eventId = eventId.next(),
-            sessionId = effect.sessionId,
-            actionId = effect.action,
-            phase = phase,
-            timestampEpochMs = nowEpochMs(),
-            resultSummary = summary,
-        )
-        scope.launch {
-            try {
-                tracker.track(trackingEvent)
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
-            }
+        result: DispatchResult?,
+    ): List<AlayaTrackingEvent> {
+        val phases = when (result) {
+            DispatchResult.ActivityLaunchRequested -> listOf(
+                TrackingPhase.REQUESTED to "requested",
+                TrackingPhase.STARTED to "activity_launch_requested",
+            )
+            DispatchResult.NotificationFallbackPublished -> listOf(
+                TrackingPhase.REQUESTED to "pending_notification_fallback",
+            )
+            DispatchResult.PendingUnlock -> listOf(
+                TrackingPhase.REQUESTED to "pending_unlock",
+            )
+            DispatchResult.NotificationPermissionDenied -> listOf(
+                TrackingPhase.REQUESTED to "pending_notification_permission_denied",
+            )
+            DispatchResult.DeliveryPending -> listOf(
+                TrackingPhase.REQUESTED to "pending_delivery",
+            )
+            DispatchResult.NotificationFallbackFailed -> listOf(
+                TrackingPhase.REQUESTED to "requested",
+                TrackingPhase.FAILED to "notification_fallback_failed",
+            )
+            DispatchResult.Expired -> listOf(
+                TrackingPhase.REQUESTED to "requested",
+                TrackingPhase.FAILED to "expired",
+            )
+            DispatchResult.NoPending -> listOf(
+                TrackingPhase.REQUESTED to "requested",
+                TrackingPhase.FAILED to "no_pending_action",
+            )
+            DispatchResult.Ignored -> listOf(
+                TrackingPhase.REQUESTED to "requested",
+                TrackingPhase.FAILED to "ignored",
+            )
+            null -> listOf(
+                TrackingPhase.REQUESTED to "requested",
+                TrackingPhase.FAILED to "dispatch_exception",
+            )
+        }
+        return phases.map { (phase, summary) ->
+            AlayaTrackingEvent(
+                eventId = eventId.next(),
+                sessionId = effect.sessionId,
+                actionId = effect.action,
+                phase = phase,
+                timestampEpochMs = nowEpochMs(),
+                resultSummary = summary,
+            )
         }
     }
 

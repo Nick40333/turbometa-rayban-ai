@@ -28,7 +28,10 @@ class VoiceActionDispatcherTest {
         val platform = fakePlatform(locked = false)
         val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000), fixedCommandIds(COMMAND_1))
 
-        assertEquals(DispatchResult.DeliveryPending, dispatcher.dispatch(VoiceActionId.QUICK_VISION, "s1"))
+        assertEquals(
+            DispatchResult.ActivityLaunchRequested,
+            dispatcher.dispatch(VoiceActionId.QUICK_VISION, "s1"),
+        )
         assertEquals(listOf(ActionHostRequest(VoiceActionId.QUICK_VISION, COMMAND_1)), platform.hostLaunchRequests)
         assertEquals(COMMAND_1, dispatcher.pendingAction()?.commandId)
     }
@@ -160,6 +163,32 @@ class VoiceActionDispatcherTest {
         )
         assertNotNull(dispatcher.pendingAction())
         assertEquals(0, platform.deliveryClearCount)
+    }
+
+    @Test
+    fun `notification fallback result is preserved for runtime tracking`() {
+        val platform = fakePlatform(locked = false).apply {
+            hostRequestResult = ActionHostRequestResult.NotificationFallbackPublished
+        }
+        val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000), fixedCommandIds(COMMAND_1))
+
+        assertEquals(
+            DispatchResult.NotificationFallbackPublished,
+            dispatcher.dispatch(VoiceActionId.LIVE_AI, "s1"),
+        )
+    }
+
+    @Test
+    fun `failed notification fallback is reported as a dispatch failure`() {
+        val platform = fakePlatform(locked = false).apply {
+            hostRequestResult = ActionHostRequestResult.NotificationFallbackFailed
+        }
+        val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000), fixedCommandIds(COMMAND_1))
+
+        assertEquals(
+            DispatchResult.NotificationFallbackFailed,
+            dispatcher.dispatch(VoiceActionId.LIVE_AI, "s1"),
+        )
     }
 
     @Test

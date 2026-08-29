@@ -1,5 +1,6 @@
 package com.smartview.glassai.services.tts
 
+import com.smartview.glassai.services.voice.ManagedVoiceSessionTts
 import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -149,7 +150,88 @@ class TtsCoordinatorTest {
         engine.done(requireNotNull(utteranceId))
 
         assertEquals(listOf(TtsUtteranceOutcome.DONE), outcomes)
+        assertEquals(0, engine.stopCount)
         assertEquals(1, engine.listenerSetCount)
+
+        coordinator.destroy()
+        assertEquals(1, engine.stopCount)
+    }
+
+    @Test
+    fun `cancellation stops the engine exactly once before terminal callback`() {
+        val scheduler = FakeScheduler()
+        val engine = FakeEngine("engine.a")
+        val coordinator = readyCoordinator(FakeFactory(listOf(engine)), scheduler)
+        val order = engine.lifecycleEvents
+        val utteranceId = requireNotNull(
+            coordinator.speakAndWait("result", Locale.US) { outcome -> order += "terminal:$outcome" },
+        )
+
+        coordinator.cancelUtterance(utteranceId)
+        coordinator.cancelUtterance(utteranceId)
+        engine.error(utteranceId)
+
+        assertEquals(listOf("stop", "terminal:CANCELLED"), order)
+        assertEquals(1, engine.stopCount)
+
+        coordinator.destroy()
+        assertEquals(1, engine.stopCount)
+    }
+
+    @Test
+    fun `timeout stops the engine exactly once before terminal callback`() {
+        val scheduler = FakeScheduler()
+        val engine = FakeEngine("engine.a")
+        val coordinator = readyCoordinator(FakeFactory(listOf(engine)), scheduler)
+        val order = engine.lifecycleEvents
+        val utteranceId = requireNotNull(
+            coordinator.speakAndWait("result", Locale.US) { outcome -> order += "terminal:$outcome" },
+        )
+
+        scheduler.runNext()
+        engine.done(utteranceId)
+
+        assertEquals(listOf("stop", "terminal:TIMEOUT"), order)
+        assertEquals(1, engine.stopCount)
+
+        coordinator.destroy()
+        assertEquals(1, engine.stopCount)
+    }
+
+    @Test
+    fun `destroy with a pending utterance stops and shuts down only once`() {
+        val scheduler = FakeScheduler()
+        val engine = FakeEngine("engine.a")
+        val coordinator = readyCoordinator(FakeFactory(listOf(engine)), scheduler)
+        val order = engine.lifecycleEvents
+        coordinator.speakAndWait("result", Locale.US) { outcome -> order += "terminal:$outcome" }
+
+        coordinator.destroy()
+        coordinator.destroy()
+
+        assertEquals(listOf("stop", "terminal:CANCELLED", "shutdown"), order)
+        assertEquals(1, engine.stopCount)
+        assertEquals(1, engine.shutdownCount)
+    }
+
+    @Test
+    fun `managed adapter close lets coordinator stop a pending engine only once`() {
+        val scheduler = FakeScheduler()
+        val engine = FakeEngine("engine.a")
+        val coordinator = readyCoordinator(FakeFactory(listOf(engine)), scheduler)
+        val managed = ManagedVoiceSessionTts(
+            enqueue = { text, terminal ->
+                coordinator.speakAndWait(text, Locale.US) { terminal() }
+            },
+            cancel = coordinator::cancelUtterance,
+            destroy = coordinator::destroy,
+        )
+        managed.speak("result") {}
+
+        managed.close()
+
+        assertEquals(1, engine.stopCount)
+        assertEquals(1, engine.shutdownCount)
     }
 
     @Test
@@ -253,14 +335,22 @@ class TtsCoordinatorTest {
         val languageResults = mutableMapOf<Locale, Int>()
         var speakResult: Int = TtsStatus.SUCCESS
         var shutdownCalled = false
+        var shutdownCount = 0
+        var stopCount = 0
         var listenerSetCount = 0
+        val lifecycleEvents = mutableListOf<String>()
 
         override fun setLanguage(locale: Locale): Int = languageResults[locale] ?: TtsStatus.AVAILABLE
         override fun setSpeechRate(rate: Float) = Unit
         override fun speak(text: String, utteranceId: String): Int = speakResult
-        override fun stop() = Unit
+        override fun stop() {
+            stopCount += 1
+            lifecycleEvents += "stop"
+        }
         override fun shutdown() {
             shutdownCalled = true
+            shutdownCount += 1
+            lifecycleEvents += "shutdown"
         }
 
         fun done(id: String) = utteranceListener?.onDone(id)

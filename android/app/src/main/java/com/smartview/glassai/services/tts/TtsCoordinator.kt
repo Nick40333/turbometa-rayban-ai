@@ -82,6 +82,7 @@ class TtsCoordinator(
     private var nextCandidateIndex = 0
     private var activeAttempt: Attempt? = null
     private var readyEngine: TtsEngine? = null
+    private var readyEngineStopIssued = false
     private var pendingUtterance: PendingUtterance? = null
 
     @Volatile
@@ -104,10 +105,12 @@ class TtsCoordinator(
         generation += 1
         activeAttempt?.let(::retireAttempt)
         activeAttempt = null
+        val cancelledPending = pendingUtterance != null
         pendingUtterance?.let { completeUtterance(it, TtsUtteranceOutcome.CANCELLED) }
-        readyEngine?.stop()
-        readyEngine?.shutdown()
+        if (!cancelledPending) stopReadyEngineOnce()
+        runCatching { readyEngine?.shutdown() }
         readyEngine = null
+        readyEngineStopIssued = false
         isReady = false
         selectedPackage = null
     }
@@ -116,6 +119,7 @@ class TtsCoordinator(
     fun speak(text: String, locale: Locale): Int {
         val engine = readyEngine ?: return TtsStatus.ERROR
         if (!supportsLocale(engine, selectedPackage ?: return TtsStatus.ERROR, locale)) return TtsStatus.ERROR
+        readyEngineStopIssued = false
         val result = engine.speak(text, nextUtteranceId())
         onEvent(TtsEvent.SpeakEnqueue(requireNotNull(selectedPackage), result))
         return result
@@ -134,6 +138,7 @@ class TtsCoordinator(
         pendingUtterance?.let { completeUtterance(it, TtsUtteranceOutcome.CANCELLED) }
         val pending = PendingUtterance(nextUtteranceId(), completion)
         pendingUtterance = pending
+        readyEngineStopIssued = false
         val result = engine.speak(text, pending.id)
         onEvent(TtsEvent.SpeakEnqueue(packageName, result))
         if (result != TtsStatus.SUCCESS) {
@@ -220,6 +225,7 @@ class TtsCoordinator(
         attempt.timeout?.cancel()
         activeAttempt = null
         readyEngine = engine
+        readyEngineStopIssued = false
         selectedPackage = attempt.requestedPackage
         isReady = true
         engine.setSpeechRate(1.1f)
@@ -278,8 +284,18 @@ class TtsCoordinator(
         pending.completed = true
         pending.timeout?.cancel()
         pendingUtterance = null
+        if (outcome == TtsUtteranceOutcome.CANCELLED || outcome == TtsUtteranceOutcome.TIMEOUT) {
+            stopReadyEngineOnce()
+        }
         selectedPackage?.let { packageName -> onEvent(TtsEvent.UtteranceTerminal(packageName, outcome)) }
         pending.completion(outcome)
+    }
+
+    private fun stopReadyEngineOnce() {
+        val engine = readyEngine ?: return
+        if (readyEngineStopIssued) return
+        readyEngineStopIssued = true
+        runCatching { engine.stop() }
     }
 
     private fun nextUtteranceId(): String = "qv_${++utteranceGeneration}"

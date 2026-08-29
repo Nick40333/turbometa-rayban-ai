@@ -2,7 +2,10 @@ package com.smartview.glassai.audio
 
 import com.smartview.glassai.alaya.AsrResult
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
@@ -11,6 +14,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class PhoneWakeAndCommandCaptureTest {
     @Test fun `wake and command frames share one phone recorder`() = runBlocking {
@@ -50,11 +55,11 @@ class PhoneWakeAndCommandCaptureTest {
     @Test fun `tts pauses samples and listening resumes afterwards`() = runBlocking {
         lateinit var capture: PhoneWakeAndCommandCapture
         val microphone = CallbackMicrophone {
-            capture.beginCommandCapture()
-            capture.setTtsSpeaking(true)
+            capture.resumeCommandCapture()
+            capture.pauseForTts()
             emit(shortArrayOf(20_000))
             emit(shortArrayOf(0))
-            capture.setTtsSpeaking(false)
+            capture.resumeCommandCapture()
             emit(shortArrayOf(20_000))
             emit(shortArrayOf(0))
         }
@@ -72,9 +77,69 @@ class PhoneWakeAndCommandCaptureTest {
         assertEquals(0, detector.acceptCount)
     }
 
+    @Test fun `tts terminal atomically resumes command capture without a kws window`() {
+        val capture = PhoneWakeAndCommandCapture(FakeMicrophone(emptyList()), FakeWakeDetector(), FakeAsr())
+
+        assertTrue(capture.pauseForTts())
+        assertEquals(PhoneCaptureState.TTS_PAUSED, capture.captureState)
+
+        assertTrue(capture.resumeCommandCapture())
+        assertEquals(PhoneCaptureState.COMMAND_CAPTURING, capture.captureState)
+    }
+
+    @Test fun `stale wake result cannot replace a command session resumed after tts`() = runBlocking {
+        val detector = BlockingWakeDetector()
+        val frameFinished = CountDownLatch(1)
+        val microphone = CallbackMicrophone {
+            emit(shortArrayOf(20_000))
+            frameFinished.countDown()
+            awaitCancellation()
+        }
+        val capture = PhoneWakeAndCommandCapture(microphone, detector, FakeAsr())
+        val events = async { capture.events.toList(mutableListOf()) }
+        val listening = async(Dispatchers.Default) { capture.startListening() }
+
+        assertTrue(detector.entered.await(2, TimeUnit.SECONDS))
+        assertTrue(capture.pauseForTts())
+        assertTrue(capture.resumeCommandCapture())
+        detector.release.countDown()
+        assertTrue(frameFinished.await(2, TimeUnit.SECONDS))
+
+        assertEquals(PhoneCaptureState.COMMAND_CAPTURING, capture.captureState)
+        listening.cancelAndJoin()
+        capture.stop()
+        assertTrue(events.await().isEmpty())
+    }
+
+    @Test fun `stale wake result is rejected after intervening capture state generations`() = runBlocking {
+        val detector = BlockingWakeDetector()
+        val frameFinished = CountDownLatch(1)
+        val microphone = CallbackMicrophone {
+            emit(shortArrayOf(20_000))
+            frameFinished.countDown()
+            awaitCancellation()
+        }
+        val capture = PhoneWakeAndCommandCapture(microphone, detector, FakeAsr())
+        val events = async { capture.events.toList(mutableListOf()) }
+        val listening = async(Dispatchers.Default) { capture.startListening() }
+
+        assertTrue(detector.entered.await(2, TimeUnit.SECONDS))
+        capture.pauseForTts()
+        capture.resumeCommandCapture()
+        capture.finishCurrentCommand()
+        detector.release.countDown()
+        assertTrue(frameFinished.await(2, TimeUnit.SECONDS))
+
+        assertEquals(PhoneCaptureState.KWS_LISTENING, capture.captureState)
+        listening.cancelAndJoin()
+        capture.stop()
+        assertTrue(events.await().isEmpty())
+    }
+
     @Test fun `a second command is emitted only after explicit rearm`() = runBlocking {
         lateinit var capture: PhoneWakeAndCommandCapture
         val asr = FakeAsr()
+        val detector = FakeWakeDetector()
         var transcriptionCountBeforeRearm = -1
         val microphone = CallbackMicrophone {
             capture.onWakeDetected()
@@ -85,13 +150,13 @@ class PhoneWakeAndCommandCaptureTest {
             emit(shortArrayOf(0))
             transcriptionCountBeforeRearm = asr.transcriptionCount
 
-            capture.beginCommandCapture()
+            capture.resumeCommandCapture()
             emit(shortArrayOf(20_000))
             emit(shortArrayOf(0))
         }
         capture = PhoneWakeAndCommandCapture(
             microphone,
-            FakeWakeDetector(),
+            detector,
             asr,
             trailingSilenceSamples = 1,
         )
@@ -102,6 +167,7 @@ class PhoneWakeAndCommandCaptureTest {
 
         assertEquals(1, transcriptionCountBeforeRearm)
         assertEquals(2, asr.transcriptionCount)
+        assertEquals(0, detector.acceptCount)
         assertEquals(2, events.await().count { it is PhoneCaptureEvent.CommandFinal })
     }
 
@@ -110,7 +176,7 @@ class PhoneWakeAndCommandCaptureTest {
         val detector = FakeWakeDetector()
         val asr = FakeAsr()
         val microphone = CallbackMicrophone {
-            capture.beginCommandCapture()
+            capture.resumeCommandCapture()
             capture.finishCurrentCommand()
             emit(shortArrayOf(20_000))
         }
@@ -171,6 +237,17 @@ class PhoneWakeAndCommandCaptureTest {
     private class FakeWakeDetector(private val triggerOnCall: Int = Int.MAX_VALUE) : PhoneWakeDetector {
         var acceptCount = 0
         override fun accept(samples: FloatArray): Boolean = ++acceptCount == triggerOnCall
+    }
+
+    private class BlockingWakeDetector : PhoneWakeDetector {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+
+        override fun accept(samples: FloatArray): Boolean {
+            entered.countDown()
+            check(release.await(2, TimeUnit.SECONDS))
+            return true
+        }
     }
 
     private class FakeAsr : PhoneCommandAsr {

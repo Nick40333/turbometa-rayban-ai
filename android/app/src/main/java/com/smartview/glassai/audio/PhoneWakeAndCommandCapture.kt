@@ -7,6 +7,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import androidx.core.content.ContextCompat
+import com.smartview.glassai.alaya.AlayaCredentials
 import com.smartview.glassai.alaya.AlayaStreamingAsrClient
 import com.smartview.glassai.alaya.AsrResult
 import kotlinx.coroutines.CancellationException
@@ -38,6 +39,14 @@ sealed interface PhoneCaptureEvent {
     data object PhoneMicrophoneUnavailable : PhoneCaptureEvent
 }
 
+enum class PhoneCaptureState {
+    KWS_LISTENING,
+    TTS_PAUSED,
+    COMMAND_CAPTURING,
+    COMMAND_PROCESSING,
+    STOPPED,
+}
+
 class PhoneWakeAndCommandCapture(
     private val microphone: PhoneMicrophone,
     private val wakeDetector: PhoneWakeDetector,
@@ -49,14 +58,17 @@ class PhoneWakeAndCommandCapture(
     val events: Flow<PhoneCaptureEvent> = eventChannel.receiveAsFlow()
 
     private val commandLock = Any()
-    @Volatile private var ttsSpeaking = false
-    private var capturingCommand = false
+    private var state = PhoneCaptureState.KWS_LISTENING
+    private var stateGeneration = 0L
     private var commandHasSpeech = false
     private var trailingSilence = 0
     private val commandPcm = mutableListOf<ByteArray>()
 
     val isCapturingCommand: Boolean
-        get() = synchronized(commandLock) { capturingCommand }
+        get() = captureState == PhoneCaptureState.COMMAND_CAPTURING
+
+    val captureState: PhoneCaptureState
+        get() = synchronized(commandLock) { state }
 
     suspend fun startListening() {
         if (!microphone.permissionGranted) {
@@ -65,12 +77,17 @@ class PhoneWakeAndCommandCapture(
         }
         try {
             microphone.frames().collect { frame ->
-                if (ttsSpeaking) return@collect
-                if (!isCapturingCommand) {
-                    val normalized = FloatArray(frame.size) { frame[it] / 32768f }
-                    if (wakeDetector.accept(normalized)) onWakeDetected()
-                } else {
-                    acceptCommandFrame(frame)
+                val snapshot = captureSnapshot()
+                when (snapshot.state) {
+                    PhoneCaptureState.KWS_LISTENING -> {
+                        val normalized = FloatArray(frame.size) { frame[it] / 32768f }
+                        if (wakeDetector.accept(normalized)) onWakeDetected(snapshot.generation)
+                    }
+                    PhoneCaptureState.COMMAND_CAPTURING -> acceptCommandFrame(frame)
+                    PhoneCaptureState.TTS_PAUSED,
+                    PhoneCaptureState.COMMAND_PROCESSING,
+                    PhoneCaptureState.STOPPED,
+                    -> Unit
                 }
             }
             completeCurrentCommand()
@@ -81,36 +98,64 @@ class PhoneWakeAndCommandCapture(
         }
     }
 
-    suspend fun onWakeDetected() {
-        if (!beginCommandCapture()) return
+    suspend fun onWakeDetected() = onWakeDetected(expectedGeneration = null)
+
+    private suspend fun onWakeDetected(expectedGeneration: Long?) {
+        val accepted = synchronized(commandLock) {
+            if (state != PhoneCaptureState.KWS_LISTENING) return@synchronized false
+            if (expectedGeneration != null && stateGeneration != expectedGeneration) {
+                return@synchronized false
+            }
+            startCommandLocked()
+            true
+        }
+        if (!accepted) return
         eventChannel.send(PhoneCaptureEvent.WakeDetected)
     }
 
-    fun beginCommandCapture(): Boolean = synchronized(commandLock) {
-        if (capturingCommand || ttsSpeaking) return false
-        capturingCommand = true
-        commandHasSpeech = false
-        trailingSilence = 0
-        commandPcm.clear()
+    fun resumeCommandCapture(): Boolean = synchronized(commandLock) {
+        when (state) {
+            PhoneCaptureState.STOPPED -> false
+            PhoneCaptureState.COMMAND_CAPTURING -> true
+            PhoneCaptureState.KWS_LISTENING,
+            PhoneCaptureState.TTS_PAUSED,
+            PhoneCaptureState.COMMAND_PROCESSING,
+            -> {
+                startCommandLocked()
+                true
+            }
+        }
+    }
+
+    fun pauseForTts(): Boolean = synchronized(commandLock) {
+        if (state == PhoneCaptureState.STOPPED) return@synchronized false
+        state = PhoneCaptureState.TTS_PAUSED
+        stateGeneration += 1
+        resetCommandAudioLocked()
         true
     }
 
     fun finishCurrentCommand() {
-        synchronized(commandLock) { resetCommandLocked() }
-    }
-
-    fun setTtsSpeaking(speaking: Boolean) {
-        ttsSpeaking = speaking
+        synchronized(commandLock) {
+            if (state == PhoneCaptureState.STOPPED) return
+            state = PhoneCaptureState.KWS_LISTENING
+            stateGeneration += 1
+            resetCommandAudioLocked()
+        }
     }
 
     fun stop() {
-        finishCurrentCommand()
+        synchronized(commandLock) {
+            state = PhoneCaptureState.STOPPED
+            stateGeneration += 1
+            resetCommandAudioLocked()
+        }
         eventChannel.close()
     }
 
     private suspend fun acceptCommandFrame(frame: ShortArray) {
         val shouldComplete = synchronized(commandLock) {
-            if (!capturingCommand) return
+            if (state != PhoneCaptureState.COMMAND_CAPTURING) return
             commandPcm += frame.toLittleEndianBytes()
             val speech = frame.any { abs(it.toInt()) >= speechThreshold }
             if (speech) {
@@ -127,8 +172,12 @@ class PhoneWakeAndCommandCapture(
 
     private suspend fun completeCurrentCommand() {
         val command = synchronized(commandLock) {
-            if (!capturingCommand) return
-            CommandAudio(commandHasSpeech, commandPcm.toList()).also { resetCommandLocked() }
+            if (state != PhoneCaptureState.COMMAND_CAPTURING) return
+            CommandAudio(commandHasSpeech, commandPcm.toList()).also {
+                state = PhoneCaptureState.COMMAND_PROCESSING
+                stateGeneration += 1
+                resetCommandAudioLocked()
+            }
         }
         if (!command.hasSpeech) {
             eventChannel.send(PhoneCaptureEvent.NoSpeech)
@@ -138,8 +187,17 @@ class PhoneWakeAndCommandCapture(
         }
     }
 
-    private fun resetCommandLocked() {
-        capturingCommand = false
+    private fun startCommandLocked() {
+        state = PhoneCaptureState.COMMAND_CAPTURING
+        stateGeneration += 1
+        resetCommandAudioLocked()
+    }
+
+    private fun captureSnapshot(): CaptureSnapshot = synchronized(commandLock) {
+        CaptureSnapshot(state, stateGeneration)
+    }
+
+    private fun resetCommandAudioLocked() {
         commandHasSpeech = false
         trailingSilence = 0
         commandPcm.clear()
@@ -148,6 +206,11 @@ class PhoneWakeAndCommandCapture(
     private data class CommandAudio(
         val hasSpeech: Boolean,
         val pcm: List<ByteArray>,
+    )
+
+    private data class CaptureSnapshot(
+        val state: PhoneCaptureState,
+        val generation: Long,
     )
 
     private fun ShortArray.toLittleEndianBytes(): ByteArray = ByteArray(size * 2).also { bytes ->
@@ -167,6 +230,16 @@ class AlayaPhoneCommandAsr(
 ) : PhoneCommandAsr {
     override suspend fun transcribe(pcm: Flow<ByteArray>, sessionId: String): AsrResult =
         client.transcribe(pcm, sessionId)
+}
+
+class CredentialRefreshingPhoneCommandAsr(
+    private val credentials: () -> AlayaCredentials?,
+    private val transcribeWith: suspend (AlayaCredentials, Flow<ByteArray>, String) -> AsrResult,
+) : PhoneCommandAsr {
+    override suspend fun transcribe(pcm: Flow<ByteArray>, sessionId: String): AsrResult {
+        val snapshot = credentials() ?: return AsrResult("")
+        return transcribeWith(snapshot, pcm, sessionId)
+    }
 }
 
 class AndroidPhoneMicrophone(private val context: Context) : PhoneMicrophone {

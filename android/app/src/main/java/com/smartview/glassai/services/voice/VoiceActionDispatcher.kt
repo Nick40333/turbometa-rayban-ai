@@ -51,7 +51,10 @@ internal data class PendingVoiceAction(
     val commandId: String,
 )
 
-internal enum class DispatchResult {
+enum class DispatchResult {
+    ActivityLaunchRequested,
+    NotificationFallbackPublished,
+    NotificationFallbackFailed,
     DeliveryPending,
     PendingUnlock,
     Expired,
@@ -99,9 +102,14 @@ internal class VoiceActionDispatcher(
         }
 
         return when (platform.requestActionHost(action, commandId)) {
+            ActionHostRequestResult.ActivityLaunchRequested ->
+                DispatchResult.ActivityLaunchRequested
+            ActionHostRequestResult.NotificationFallbackPublished ->
+                DispatchResult.NotificationFallbackPublished
             ActionHostRequestResult.NotificationPermissionDenied ->
                 DispatchResult.NotificationPermissionDenied
-            else -> DispatchResult.DeliveryPending
+            ActionHostRequestResult.NotificationFallbackFailed ->
+                DispatchResult.NotificationFallbackFailed
         }
     }
 
