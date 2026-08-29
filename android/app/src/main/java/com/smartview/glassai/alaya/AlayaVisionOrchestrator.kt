@@ -111,7 +111,8 @@ class GatewayAlayaVisionPort(
 
     override suspend fun vision(params: VisionRequestParams): String {
         val payload = client.request("glasses.vision", params, 15_000).asJsonObject
-        return payload.get("text")?.asString
+        return payload.get("reply")?.asString
+            ?: payload.get("text")?.asString
             ?: payload.get("description")?.asString
             ?: throw GatewayProtocolError("Alaya vision response has no text")
     }

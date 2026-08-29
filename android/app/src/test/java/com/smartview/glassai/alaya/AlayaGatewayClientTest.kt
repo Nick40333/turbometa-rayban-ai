@@ -112,6 +112,24 @@ class AlayaGatewayClientTest {
         }
     }
 
+    @Test fun `vision accepts Alaya reply payload`() = runBlocking {
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+                "glasses.vision" -> ws.send(
+                    """{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{"reply":"前面有一张桌子"}}""",
+                )
+            }
+        })
+        client.connect(credentials(), "local-1")
+
+        val description = GatewayAlayaVisionPort(client).vision(
+            VisionRequestParams(text = "看看这是什么", image = "jpeg-base64"),
+        )
+
+        assertEquals("前面有一张桌子", description)
+    }
+
     @Test fun `request timeout and socket close reject pending operations`() = runBlocking {
         server.enqueue(webSocket { ws, frame ->
             if (frame["method"]?.asString == "connect") hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
