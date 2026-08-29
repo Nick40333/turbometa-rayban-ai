@@ -1,6 +1,7 @@
 package com.smartview.glassai
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.compose.setContent
@@ -18,6 +19,8 @@ import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.smartview.glassai.managers.LanguageManager
 import com.smartview.glassai.services.voice.VoiceActionDispatcher
+import com.smartview.glassai.services.voice.EXTRA_VOICE_ACTION_ID
+import com.smartview.glassai.services.voice.consumeVoiceActionIntent
 import com.smartview.glassai.ui.navigation.TurboMetaNavigation
 import com.smartview.glassai.ui.theme.TurboMetaTheme
 import com.smartview.glassai.viewmodels.WearablesViewModel
@@ -82,6 +85,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        acceptVoiceActionIntent(intent)
         enableEdgeToEdge()
 
         // Initialize Language Manager (for app language switching)
@@ -108,6 +112,25 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         voiceActionDispatcher.resumePendingAfterUnlock()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        acceptVoiceActionIntent(intent)
+    }
+
+    private fun acceptVoiceActionIntent(intent: Intent?) {
+        if (intent == null) return
+        consumeVoiceActionIntent(
+            intentAction = intent.action,
+            actionIdValue = intent.getStringExtra(EXTRA_VOICE_ACTION_ID),
+            accept = { action -> voiceActionDispatcher.acceptActionIntent(action) },
+            markConsumed = {
+                intent.action = null
+                intent.removeExtra(EXTRA_VOICE_ACTION_ID)
+            },
+        )
     }
 
     private fun checkAndRequestPermissions() {

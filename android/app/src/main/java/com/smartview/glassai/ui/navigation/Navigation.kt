@@ -15,6 +15,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -25,7 +28,8 @@ import com.meta.wearable.dat.core.types.PermissionStatus
 import com.smartview.glassai.R
 import com.smartview.glassai.services.voice.ACTION_EXECUTE_VOICE_ACTION
 import com.smartview.glassai.services.voice.EXTRA_VOICE_ACTION_ID
-import com.smartview.glassai.services.voice.VoiceActionId
+import com.smartview.glassai.services.voice.VoiceActionDispatcher
+import com.smartview.glassai.services.voice.parseVoiceActionId
 import com.smartview.glassai.ui.screens.*
 import com.smartview.glassai.ui.theme.Primary
 import com.smartview.glassai.viewmodels.WearablesViewModel
@@ -57,9 +61,6 @@ sealed class BottomNavItem(
     object Settings : BottomNavItem("settings", Icons.Default.Person, R.string.settings)
 }
 
-internal fun parseVoiceActionId(value: String?): VoiceActionId? =
-    runCatching { VoiceActionId.valueOf(value.orEmpty()) }.getOrNull()
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TurboMetaNavigation(
@@ -68,21 +69,25 @@ fun TurboMetaNavigation(
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
-    val wakeWordNavigationController = remember(navController) {
-        WakeWordNavigationController { route ->
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val voiceActionDispatcher = remember(context) {
+        VoiceActionDispatcher.getInstance(context.applicationContext)
+    }
+    val wakeWordNavigationController = remember(navController, voiceActionDispatcher) {
+        WakeWordNavigationController(voiceActionDispatcher) { route ->
             navController.navigate(route) {
                 launchSingleTop = true
             }
         }
     }
 
-    DisposableEffect(context, wakeWordNavigationController) {
-        wakeWordNavigationController.activate()
+    DisposableEffect(context, lifecycleOwner, wakeWordNavigationController) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.action != ACTION_EXECUTE_VOICE_ACTION) return
                 val action = parseVoiceActionId(intent.getStringExtra(EXTRA_VOICE_ACTION_ID)) ?: return
-                wakeWordNavigationController.onVoiceAction(action)
+                if (voiceActionDispatcher.pendingAction()?.action != action) return
+                wakeWordNavigationController.onPendingAction()
             }
         }
         ContextCompat.registerReceiver(
@@ -91,8 +96,20 @@ fun TurboMetaNavigation(
             IntentFilter(ACTION_EXECUTE_VOICE_ACTION),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
+        wakeWordNavigationController.activate()
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> wakeWordNavigationController.onResume()
+                Lifecycle.Event.ON_PAUSE,
+                Lifecycle.Event.ON_STOP,
+                -> wakeWordNavigationController.onPause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
         onDispose {
             wakeWordNavigationController.dispose()
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
             context.unregisterReceiver(receiver)
         }
     }
