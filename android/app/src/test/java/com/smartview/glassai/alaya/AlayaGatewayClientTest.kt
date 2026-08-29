@@ -1,0 +1,148 @@
+package com.smartview.glassai.alaya
+
+import com.google.gson.JsonParser
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.util.concurrent.TimeUnit
+
+class AlayaGatewayClientTest {
+    private lateinit var server: MockWebServer
+    private lateinit var http: OkHttpClient
+    private lateinit var client: AlayaGatewayClient
+
+    @Before fun setUp() {
+        server = MockWebServer().also { it.start() }
+        http = OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).build()
+        client = AlayaGatewayClient(http)
+    }
+
+    @After fun tearDown() = runBlocking {
+        client.close()
+        http.dispatcher.executorService.shutdownNow()
+        http.connectionPool.evictAll()
+        server.shutdown()
+    }
+
+    @Test fun `challenge handshake becomes ready only after required capabilities`() = runBlocking {
+        server.enqueue(webSocket { ws, frame ->
+            if (frame["method"]?.asString == "connect") {
+                assertEquals("device-token", frame["params"].asJsonObject["auth"].asJsonObject["token"].asString)
+                hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+            }
+        })
+
+        val hello = client.connect(credentials(), "local-1")
+
+        assertEquals(AlayaConnectionState.READY, client.state.value)
+        assertEquals(3, hello.protocolVersion)
+        assertTrue(hello.methods.containsAll(listOf("glasses.vision", "chat.send")))
+    }
+
+    @Test fun `missing chat capability rejects connection`() = runBlocking {
+        server.enqueue(webSocket { ws, frame ->
+            if (frame["method"]?.asString == "connect") hello(ws, frame["id"].asLong, listOf("glasses.vision"))
+        })
+
+        val error = runCatching { client.connect(credentials(), "local-1") }.exceptionOrNull()
+
+        assertTrue(error is MissingCapability)
+        assertEquals(AlayaConnectionState.FAILED, client.state.value)
+    }
+
+    @Test fun `concurrent responses are correlated by id even in reverse order`() = runBlocking {
+        val requests = mutableListOf<Pair<Long, String>>()
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+                "first", "second" -> synchronized(requests) {
+                    requests += frame["id"].asLong to frame["method"].asString
+                    if (requests.size == 2) requests.asReversed().forEach { (id, method) ->
+                        ws.send("""{"type":"res","id":$id,"ok":true,"payload":{"value":"$method"}}""")
+                    }
+                }
+            }
+        })
+        client.connect(credentials(), "local-1")
+
+        coroutineScope {
+            val first = async { client.request("first", emptyMap<String, String>(), 2_000) }
+            val second = async { client.request("second", emptyMap<String, String>(), 2_000) }
+            assertEquals("first", first.await().asJsonObject["value"].asString)
+            assertEquals("second", second.await().asJsonObject["value"].asString)
+        }
+    }
+
+    @Test fun `chat events stream deltas and done`() = runBlocking {
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+                "chat.send" -> {
+                    ws.send("""{"type":"event","event":"chat","payload":{"type":"text_delta","conversationId":"c1","text":"前面有一张"}}""")
+                    ws.send("""{"type":"event","event":"chat","payload":{"type":"text_delta","conversationId":"c1","text":"桌子"}}""")
+                    ws.send("""{"type":"event","event":"chat","payload":{"type":"done","conversationId":"c1"}}""")
+                    ws.send("""{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{}}""")
+                }
+            }
+        })
+        client.connect(credentials(), "local-1")
+
+        coroutineScope {
+            val events = async(start = CoroutineStart.UNDISPATCHED) {
+                client.chatEvents("c1").take(3).toList()
+            }
+            client.request("chat.send", mapOf("text" to "look"), 2_000)
+            val result = events.await()
+            assertEquals("前面有一张桌子", result.filterIsInstance<AlayaChatEvent.TextDelta>().joinToString("") { it.text })
+            assertTrue(result.last() is AlayaChatEvent.Done)
+        }
+    }
+
+    @Test fun `request timeout and socket close reject pending operations`() = runBlocking {
+        server.enqueue(webSocket { ws, frame ->
+            if (frame["method"]?.asString == "connect") hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+            if (frame["method"]?.asString == "close-me") ws.close(1000, "bye")
+        })
+        client.connect(credentials(), "local-1")
+        assertTrue(runCatching { client.request("never", emptyMap<String, String>(), 50) }.exceptionOrNull() is GatewayRequestTimeout)
+        assertTrue(runCatching { client.request("close-me", emptyMap<String, String>(), 2_000) }.isFailure)
+    }
+
+    private fun credentials() = AlayaCredentials(
+        "device-token", "instance", "phone", 1, server.url("/"),
+    )
+
+    private fun webSocket(onFrame: (WebSocket, com.google.gson.JsonObject) -> Unit): MockResponse =
+        MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(ws: WebSocket, response: Response) {
+                ws.send("""{"type":"event","event":"connect.challenge","payload":{"nonce":"n1","protocolMin":3,"protocolMax":3},"seq":1}""")
+            }
+
+            override fun onMessage(ws: WebSocket, text: String) {
+                onFrame(ws, JsonParser.parseString(text).asJsonObject)
+            }
+
+            override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                ws.close(code, null)
+            }
+        })
+
+    private fun hello(ws: WebSocket, id: Long, methods: List<String>) {
+        val methodJson = methods.joinToString(",") { "\"$it\"" }
+        ws.send("""{"type":"res","id":$id,"ok":true,"payload":{"status":"hello-ok","protocolVersion":3,"serverVersion":"test","methods":[$methodJson],"events":["chat"]}}""")
+    }
+}
