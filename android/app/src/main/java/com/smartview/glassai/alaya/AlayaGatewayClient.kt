@@ -28,6 +28,8 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 enum class AlayaConnectionState { DISCONNECTED, CONNECTING, AUTHENTICATING, READY, FAILED }
@@ -65,6 +67,8 @@ class AlayaGatewayClient(
     private val _chatEvents = MutableSharedFlow<AlayaChatEvent>()
     private val connectionMutex = Mutex()
     private val connectionStateLock = Any()
+    private val stateCommits = ConcurrentLinkedQueue<StateCommit>()
+    private val publishingState = AtomicBoolean(false)
     private val eventScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     val state: StateFlow<AlayaConnectionState> = _state.asStateFlow()
@@ -76,7 +80,9 @@ class AlayaGatewayClient(
     @Volatile private var localDeviceId: String? = null
     @Volatile private var eventInbox: Channel<QueuedChatEvent>? = null
     @Volatile private var eventPump: Job? = null
-    @Volatile internal var beforeFailureStateCommit: (() -> Unit)? = null
+    @Volatile private var publishedStateRevision: Long = 0
+    private var connectionState = AlayaConnectionState.DISCONNECTED
+    private var stateRevision: Long = 0
 
     suspend fun connect(credentials: AlayaCredentials, localDeviceId: String): GatewayHello =
         connectionMutex.withLock { connectLocked(credentials, localDeviceId) }
@@ -96,14 +102,15 @@ class AlayaGatewayClient(
         restartEventPump()
         val completion = CompletableDeferred<GatewayHello>()
         val generation = generations.incrementAndGet()
-        synchronized(connectionStateLock) {
+        val connectingState = synchronized(connectionStateLock) {
             this.credentials = credentials
             this.localDeviceId = localDeviceId
             activeGeneration = generation
             connectAttempt = ConnectAttempt(generation, completion)
             socket = null
-            _state.value = AlayaConnectionState.CONNECTING
+            commitStateLocked(AlayaConnectionState.CONNECTING)
         }
+        publishState(connectingState)
 
         val socketUrl = credentials.gatewayHttpBase.newBuilder()
             .encodedPath("/remote/ws/v3")
@@ -115,7 +122,7 @@ class AlayaGatewayClient(
             connectionListener(generation),
         )
         val published = synchronized(connectionStateLock) {
-            if (activeGeneration == generation && _state.value != AlayaConnectionState.FAILED) {
+            if (activeGeneration == generation && connectionState != AlayaConnectionState.FAILED) {
                 socket = newSocket
                 true
             } else {
@@ -126,18 +133,27 @@ class AlayaGatewayClient(
         return try {
             withTimeout(CONNECT_TIMEOUT_MILLIS) { completion.await() }
         } catch (error: Exception) {
-            val failedSocket = synchronized(connectionStateLock) {
+            val detached = synchronized(connectionStateLock) {
                 if (activeGeneration == generation) {
-                    _state.value = AlayaConnectionState.FAILED
                     val currentSocket = socket
                     socket = null
+                    val attemptCompletion = connectAttempt?.completion
                     connectAttempt = null
-                    currentSocket
+                    DetachedConnection(
+                        attempt = attemptCompletion,
+                        pending = drainPendingLocked(),
+                        socket = currentSocket,
+                        stateCommit = commitStateLocked(AlayaConnectionState.FAILED),
+                    )
                 } else {
                     null
                 }
             }
-            failedSocket?.cancel()
+            detached?.let {
+                publishState(it.stateCommit)
+                notifyFailure(it, error)
+                it.socket?.cancel()
+            }
             throw error
         }
     }
@@ -146,7 +162,7 @@ class AlayaGatewayClient(
         val id = ids.incrementAndGet()
         val completion = CompletableDeferred<JsonElement>()
         val requestSocket = synchronized(connectionStateLock) {
-            check(_state.value == AlayaConnectionState.READY) { "Alaya Gateway is not ready" }
+            check(connectionState == AlayaConnectionState.READY) { "Alaya Gateway is not ready" }
             pending[id] = completion
             socket
         }
@@ -156,7 +172,7 @@ class AlayaGatewayClient(
         if (!sent) {
             pending.remove(id)
             val explicitlyClosed = synchronized(connectionStateLock) {
-                _state.value == AlayaConnectionState.DISCONNECTED && credentials == null
+                connectionState == AlayaConnectionState.DISCONNECTED && credentials == null
             }
             throw if (explicitlyClosed) GatewayClosed() else GatewayDisconnected()
         }
@@ -174,15 +190,12 @@ class AlayaGatewayClient(
 
     suspend fun close() {
         connectionMutex.withLock {
-            synchronized(connectionStateLock) {
-                credentials = null
-                localDeviceId = null
-            }
-            retireCurrentConnection(GatewayClosed())
+            retireCurrentConnection(
+                error = GatewayClosed(),
+                clearCredentials = true,
+                stateAfter = AlayaConnectionState.DISCONNECTED,
+            )
             stopEventPump()
-            synchronized(connectionStateLock) {
-                _state.value = AlayaConnectionState.DISCONNECTED
-            }
         }
     }
 
@@ -222,11 +235,11 @@ class AlayaGatewayClient(
                 val auth = credentials ?: return
                 val deviceId = localDeviceId ?: return
                 val attempt = connectAttempt?.takeIf { it.generation == generation } ?: return
-                _state.value = AlayaConnectionState.AUTHENTICATING
                 attempt.requestId = id
-                auth to deviceId
+                Triple(auth, deviceId, commitStateLocked(AlayaConnectionState.AUTHENTICATING))
             }
-            val (auth, deviceId) = authAndDevice
+            val (auth, deviceId, authenticatingState) = authAndDevice
+            publishState(authenticatingState)
             val params = mapOf(
                 "auth" to mapOf("token" to auth.deviceToken),
                 "protocolMin" to 3,
@@ -274,15 +287,16 @@ class AlayaGatewayClient(
                 failConnection(generation, webSocket, MissingCapability(missing))
                 return
             }
-            synchronized(connectionStateLock) {
+            val ready = synchronized(connectionStateLock) {
                 if (!isCurrentLocked(generation, webSocket)) return
                 val attempt = connectAttempt?.takeIf {
                     it.generation == generation && it.requestId == id
                 } ?: return
-                _state.value = AlayaConnectionState.READY
                 connectAttempt = null
-                attempt.completion.complete(hello)
+                attempt.completion to commitStateLocked(AlayaConnectionState.READY)
             }
+            publishState(ready.second)
+            ready.first.complete(hello)
             return
         }
 
@@ -308,15 +322,22 @@ class AlayaGatewayClient(
     private fun JsonObject.string(name: String): String? = get(name)?.takeUnless { it.isJsonNull }?.asString
 
     private fun failConnection(generation: Long, webSocket: WebSocket, error: Exception) {
-        synchronized(connectionStateLock) {
+        val detached = synchronized(connectionStateLock) {
             if (!isCurrentLocked(generation, webSocket)) return
-            beforeFailureStateCommit?.invoke()
-            _state.value = AlayaConnectionState.FAILED
-            connectAttempt?.takeIf { it.generation == generation }?.completion?.completeExceptionally(error)
+            val attempt = connectAttempt
+            val attemptCompletion = if (attempt?.generation == generation) attempt.completion else null
             connectAttempt = null
-            rejectPending(error)
+            val currentSocket = socket
             socket = null
+            DetachedConnection(
+                attempt = attemptCompletion,
+                pending = drainPendingLocked(),
+                socket = currentSocket,
+                stateCommit = commitStateLocked(AlayaConnectionState.FAILED),
+            )
         }
+        publishState(detached.stateCommit)
+        notifyFailure(detached, error)
     }
 
     private fun isCurrent(generation: Long, webSocket: WebSocket): Boolean =
@@ -328,17 +349,31 @@ class AlayaGatewayClient(
                 (socket == null && connectAttempt?.generation == generation)
             )
 
-    private fun retireCurrentConnection(error: Exception) {
-        val previousSocket = synchronized(connectionStateLock) {
+    private fun retireCurrentConnection(
+        error: Exception,
+        clearCredentials: Boolean = false,
+        stateAfter: AlayaConnectionState? = null,
+    ) {
+        val detached = synchronized(connectionStateLock) {
             activeGeneration = generations.incrementAndGet()
             val currentSocket = socket
             socket = null
-            connectAttempt?.completion?.completeExceptionally(error)
+            val attemptCompletion = connectAttempt?.completion
             connectAttempt = null
-            rejectPending(error)
-            currentSocket
+            if (clearCredentials) {
+                credentials = null
+                localDeviceId = null
+            }
+            DetachedConnection(
+                attempt = attemptCompletion,
+                pending = drainPendingLocked(),
+                socket = currentSocket,
+                stateCommit = stateAfter?.let(::commitStateLocked),
+            )
         }
-        previousSocket?.close(1000, "connection replaced")
+        publishState(detached.stateCommit)
+        notifyFailure(detached, error)
+        detached.socket?.close(1000, "connection replaced")
     }
 
     private suspend fun restartEventPump() {
@@ -359,9 +394,40 @@ class AlayaGatewayClient(
         eventPump = null
     }
 
-    private fun rejectPending(error: Exception) {
-        pending.entries.toList().forEach { (id, completion) ->
-            if (pending.remove(id, completion)) completion.completeExceptionally(error)
+    private fun drainPendingLocked(): List<CompletableDeferred<JsonElement>> {
+        val detached = ArrayList<CompletableDeferred<JsonElement>>(pending.size)
+        for ((id, completion) in pending.entries.toList()) {
+            if (pending.remove(id, completion)) detached += completion
+        }
+        return detached
+    }
+
+    private fun notifyFailure(detached: DetachedConnection, error: Exception) {
+        detached.attempt?.completeExceptionally(error)
+        for (completion in detached.pending) completion.completeExceptionally(error)
+    }
+
+    private fun commitStateLocked(state: AlayaConnectionState): StateCommit? {
+        if (connectionState == state) return null
+        connectionState = state
+        return StateCommit(++stateRevision, state)
+    }
+
+    private fun publishState(commit: StateCommit?) {
+        if (commit == null) return
+        stateCommits.add(commit)
+        if (!publishingState.compareAndSet(false, true)) return
+        while (true) {
+            var next = stateCommits.poll()
+            while (next != null) {
+                if (next.revision > publishedStateRevision) {
+                    publishedStateRevision = next.revision
+                    _state.value = next.state
+                }
+                next = stateCommits.poll()
+            }
+            publishingState.set(false)
+            if (stateCommits.isEmpty() || !publishingState.compareAndSet(false, true)) return
         }
     }
 
@@ -380,5 +446,17 @@ class AlayaGatewayClient(
     private data class QueuedChatEvent(
         val generation: Long,
         val event: AlayaChatEvent,
+    )
+
+    private data class DetachedConnection(
+        val attempt: CompletableDeferred<GatewayHello>?,
+        val pending: List<CompletableDeferred<JsonElement>>,
+        val socket: WebSocket?,
+        val stateCommit: StateCommit?,
+    )
+
+    private data class StateCommit(
+        val revision: Long,
+        val state: AlayaConnectionState,
     )
 }

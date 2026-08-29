@@ -13,7 +13,6 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -23,12 +22,10 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -311,10 +308,54 @@ class AlayaGatewayClientTest {
         assertEquals(2, lateEventsSent.get())
     }
 
-    @Test fun `failure cleanup and reconnect publication share one critical section`() = runBlocking {
+    @Test fun `pending completion cannot reenter reconnect before failure commit finishes`() = runBlocking {
+        repeat(10) { round ->
+            val firstServerSocket = AtomicReference<WebSocket>()
+            val pendingReceived = CompletableDeferred<Unit>()
+            server.enqueue(webSocket { ws, frame ->
+                firstServerSocket.compareAndSet(null, ws)
+                when (frame["method"]?.asString) {
+                    "connect" -> hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+                    "pending" -> pendingReceived.complete(Unit)
+                }
+            })
+            server.enqueue(webSocket { ws, frame ->
+                when (frame["method"]?.asString) {
+                    "connect" -> hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+                    "ping" -> ws.send(
+                        """{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{"value":"new-$round"}}""",
+                    )
+                }
+            })
+            client.connect(credentials(), "local-$round")
+            val reconnectAfterFailure = async(
+                context = Dispatchers.Unconfined,
+                start = CoroutineStart.UNDISPATCHED,
+            ) {
+                val error = runCatching {
+                    client.request("pending", emptyMap<String, String>(), 2_000)
+                }.exceptionOrNull()
+                client.reconnect()
+                error
+            }
+
+            withTimeout(2_000) { pendingReceived.await() }
+            checkNotNull(firstServerSocket.get()).close(1011, "controlled old failure")
+
+            val error = withTimeout(2_000) { reconnectAfterFailure.await() }
+
+            assertTrue(error is GatewayDisconnected)
+            assertEquals(AlayaConnectionState.READY, client.state.value)
+            assertEquals(
+                "new-$round",
+                client.request("ping", emptyMap<String, String>(), 500).asJsonObject["value"].asString,
+            )
+            client.close()
+        }
+    }
+
+    @Test fun `state collector cannot reenter reconnect before failure commit finishes`() = runBlocking {
         val firstServerSocket = AtomicReference<WebSocket>()
-        val failureEntered = CountDownLatch(1)
-        val releaseFailure = CountDownLatch(1)
         server.enqueue(webSocket { ws, frame ->
             firstServerSocket.compareAndSet(null, ws)
             if (frame["method"]?.asString == "connect") {
@@ -322,27 +363,33 @@ class AlayaGatewayClientTest {
             }
         })
         server.enqueue(webSocket { ws, frame ->
-            if (frame["method"]?.asString == "connect") {
-                hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+                "ping" -> ws.send(
+                    """{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{"value":"new"}}""",
+                )
             }
         })
         client.connect(credentials(), "local-1")
-        client.beforeFailureStateCommit = {
-            failureEntered.countDown()
-            releaseFailure.await(5, TimeUnit.SECONDS)
+        val reconnected = CompletableDeferred<Unit>()
+        val collector = launch(
+            context = Dispatchers.Unconfined,
+            start = CoroutineStart.UNDISPATCHED,
+        ) {
+            client.state.collect { state ->
+                if (state == AlayaConnectionState.FAILED) {
+                    client.reconnect()
+                    reconnected.complete(Unit)
+                }
+            }
         }
 
         checkNotNull(firstServerSocket.get()).close(1011, "controlled old failure")
-        assertTrue(withContext(Dispatchers.IO) { failureEntered.await(2, TimeUnit.SECONDS) })
-        val reconnect = async(Dispatchers.IO) { client.reconnect() }
-        try {
-            delay(100)
-            assertFalse(reconnect.isCompleted)
-        } finally {
-            releaseFailure.countDown()
-        }
-        withTimeout(2_000) { reconnect.await() }
+        withTimeout(2_000) { reconnected.await() }
+
         assertEquals(AlayaConnectionState.READY, client.state.value)
+        assertEquals("new", client.request("ping", emptyMap<String, String>(), 500).asJsonObject["value"].asString)
+        collector.cancel()
     }
 
     private fun credentials() = AlayaCredentials(
