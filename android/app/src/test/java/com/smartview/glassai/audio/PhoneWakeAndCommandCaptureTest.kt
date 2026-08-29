@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
@@ -209,6 +210,23 @@ class PhoneWakeAndCommandCaptureTest {
         assertTrue(events.await().isEmpty())
     }
 
+    @Test fun `external microphone stop unblocks a blocking capture read`() = runBlocking {
+        val microphone = BlockingMicrophone()
+        val capture = PhoneWakeAndCommandCapture(microphone, FakeWakeDetector(), FakeAsr())
+        val listening = async(Dispatchers.Default) { capture.startListening() }
+
+        assertTrue(microphone.readEntered.await(2, TimeUnit.SECONDS))
+        capture.requestMicrophoneStop()
+
+        repeat(200) {
+            if (!listening.isCompleted) delay(10)
+        }
+        assertTrue("capture read must be unblocked by the external stop signal", listening.isCompleted)
+        listening.await()
+        assertEquals(1, microphone.stopCount)
+        capture.stop()
+    }
+
     private class FakeMicrophone(
         private val chunks: List<ShortArray>,
         override val permissionGranted: Boolean = true,
@@ -232,6 +250,23 @@ class PhoneWakeAndCommandCaptureTest {
     private class CancelledMicrophone : PhoneMicrophone {
         override val permissionGranted = true
         override fun frames(): Flow<ShortArray> = flow { throw CancellationException("stopped") }
+    }
+
+    private class BlockingMicrophone : PhoneMicrophone {
+        override val permissionGranted = true
+        val readEntered = CountDownLatch(1)
+        private val stopped = CountDownLatch(1)
+        var stopCount = 0
+
+        override fun frames(): Flow<ShortArray> = flow {
+            readEntered.countDown()
+            check(stopped.await(2, TimeUnit.SECONDS))
+        }
+
+        override fun stop() {
+            stopCount += 1
+            stopped.countDown()
+        }
     }
 
     private class FakeWakeDetector(private val triggerOnCall: Int = Int.MAX_VALUE) : PhoneWakeDetector {

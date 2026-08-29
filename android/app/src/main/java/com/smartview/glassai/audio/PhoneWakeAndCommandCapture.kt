@@ -17,11 +17,13 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.receiveAsFlow
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 interface PhoneMicrophone {
     val permissionGranted: Boolean
     fun frames(): Flow<ShortArray>
+    fun stop() = Unit
 }
 
 fun interface PhoneWakeDetector {
@@ -144,6 +146,15 @@ class PhoneWakeAndCommandCapture(
         }
     }
 
+    fun requestMicrophoneStop() {
+        synchronized(commandLock) {
+            state = PhoneCaptureState.STOPPED
+            stateGeneration += 1
+            resetCommandAudioLocked()
+        }
+        microphone.stop()
+    }
+
     fun stop() {
         synchronized(commandLock) {
             state = PhoneCaptureState.STOPPED
@@ -242,42 +253,150 @@ class CredentialRefreshingPhoneCommandAsr(
     }
 }
 
-class AndroidPhoneMicrophone(private val context: Context) : PhoneMicrophone {
+internal interface PhoneAudioRecorder {
+    val initialized: Boolean
+    fun start()
+    fun read(buffer: ShortArray): Int
+    fun stop()
+    fun release()
+}
+
+class AndroidPhoneMicrophone internal constructor(
+    permissionGranted: () -> Boolean,
+    private val recorderFactory: () -> PhoneAudioRecorder,
+) : PhoneMicrophone {
+    private val permissionCheck = permissionGranted
+    private val recorderLock = Any()
+
+    @Volatile
+    private var stopped = false
+    private var activeRecorder: RecorderLease? = null
+
+    constructor(context: Context) : this(
+        permissionGranted = {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        },
+        recorderFactory = ::createAndroidRecorder,
+    )
+
     override val permissionGranted: Boolean
-        get() = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
+        get() = permissionCheck()
 
     override fun frames(): Flow<ShortArray> = flow {
-        val minimum = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        )
-        check(minimum > 0) { "Unable to determine microphone buffer size" }
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            maxOf(minimum * 2, FRAME_SAMPLES * Short.SIZE_BYTES),
-        )
-        check(recorder.state == AudioRecord.STATE_INITIALIZED) { "Unable to initialize phone microphone" }
+        val recorder = RecorderLease(recorderFactory())
+        val attached = synchronized(recorderLock) {
+            if (stopped) {
+                false
+            } else {
+                check(activeRecorder == null) { "Phone microphone is already in use" }
+                activeRecorder = recorder
+                true
+            }
+        }
+        if (!attached) {
+            recorder.close()
+            return@flow
+        }
         val buffer = ShortArray(FRAME_SAMPLES)
         try {
-            recorder.startRecording()
-            while (true) {
-                val count = recorder.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+            check(recorder.initialized) { "Unable to initialize phone microphone" }
+            if (!recorder.start()) return@flow
+            while (!stopped && !recorder.isClosed) {
+                val count = recorder.read(buffer)
+                if (count < 0 && (stopped || recorder.isClosed)) break
                 check(count >= 0) { "Phone microphone read failed: $count" }
                 if (count > 0) emit(buffer.copyOf(count))
             }
         } finally {
-            runCatching { recorder.stop() }
-            recorder.release()
+            synchronized(recorderLock) {
+                if (activeRecorder === recorder) activeRecorder = null
+            }
+            recorder.close()
+        }
+    }
+
+    override fun stop() {
+        val recorder = synchronized(recorderLock) {
+            stopped = true
+            activeRecorder
+        }
+        recorder?.close()
+    }
+
+    private class RecorderLease(private val recorder: PhoneAudioRecorder) {
+        private val closed = AtomicBoolean(false)
+        private val startCloseLock = Any()
+
+        val initialized: Boolean
+            get() = recorder.initialized
+
+        val isClosed: Boolean
+            get() = closed.get()
+
+        fun start(): Boolean = synchronized(startCloseLock) {
+            if (closed.get()) return@synchronized false
+            recorder.start()
+            true
+        }
+
+        fun read(buffer: ShortArray): Int = recorder.read(buffer)
+
+        fun close() {
+            synchronized(startCloseLock) {
+                if (!closed.compareAndSet(false, true)) return
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+            }
         }
     }
 
     private companion object {
         const val SAMPLE_RATE = 16_000
         const val FRAME_SAMPLES = 1_600
+
+        fun createAndroidRecorder(): PhoneAudioRecorder {
+            val minimum = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            check(minimum > 0) { "Unable to determine microphone buffer size" }
+            return AndroidPhoneAudioRecorder(
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minimum * 2, FRAME_SAMPLES * Short.SIZE_BYTES),
+                ),
+            )
+        }
+    }
+}
+
+private class AndroidPhoneAudioRecorder(
+    private val recorder: AudioRecord,
+) : PhoneAudioRecorder {
+    override val initialized: Boolean
+        get() = recorder.state == AudioRecord.STATE_INITIALIZED
+
+    override fun start() {
+        recorder.startRecording()
+    }
+
+    override fun read(buffer: ShortArray): Int = recorder.read(
+        buffer,
+        0,
+        buffer.size,
+        AudioRecord.READ_BLOCKING,
+    )
+
+    override fun stop() {
+        recorder.stop()
+    }
+
+    override fun release() {
+        recorder.release()
     }
 }

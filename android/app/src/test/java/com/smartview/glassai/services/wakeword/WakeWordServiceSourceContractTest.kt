@@ -47,7 +47,7 @@ class WakeWordServiceSourceContractTest {
         assertFalse(serviceSource.contains("shouldPauseWakeAudioForQuickVisionStatus"))
         assertFalse(serviceSource.contains("releaseWakeWordGateForTerminalStatus"))
         assertFalse(serviceSource.contains("isTerminalQuickVisionStatus"))
-        assertTrue(serviceSource.contains("voiceRuntime.close()"))
+        assertTrue(serviceSource.contains("add { runtime.close() }"))
     }
 
     @Test
@@ -66,11 +66,25 @@ class WakeWordServiceSourceContractTest {
         assertTrue(runtimeInitialization > foreground)
         assertTrue(sherpaInitialization > runtimeInitialization)
         assertFalse(onCreate.contains("initializeVoiceRuntime()"))
-        assertTrue(serviceSource.contains("return if (started) START_STICKY else START_NOT_STICKY"))
+        assertTrue(serviceSource.contains("return START_STICKY"))
     }
 
     @Test
-    fun `destroy joins detached jobs before isolated resource cleanup and always calls super`() {
+    fun `action stop is asynchronous deduplicated and finishes only from the main callback`() {
+        val serviceSource = serviceSource()
+        val actionStop = serviceSource.substring(
+            serviceSource.indexOf("if (intent?.action == ACTION_STOP)"),
+            serviceSource.indexOf("startForeground(NOTIFICATION_ID, createNotification())"),
+        )
+
+        assertTrue(actionStop.contains("stopController.requestStop(startId)"))
+        assertFalse(actionStop.contains("runBlocking"))
+        assertTrue(serviceSource.contains("stopSelfResult(startId)"))
+        assertTrue(serviceSource.contains("Dispatchers.Main.immediate"))
+    }
+
+    @Test
+    fun `destroy bounds its wait and leaves timed out resources to detached cleanup`() {
         val serviceSource = serviceSource()
         val onDestroy = serviceSource.substring(
             serviceSource.indexOf("override fun onDestroy()"),
@@ -78,10 +92,14 @@ class WakeWordServiceSourceContractTest {
         )
 
         assertTrue(onDestroy.contains("pipelineLifecycle.stop"))
+        assertTrue(onDestroy.contains("timeoutMs = DESTROY_CLEANUP_TIMEOUT_MS"))
+        assertTrue(onDestroy.contains("VoicePipelineStopResult.DeferredCleanup"))
         assertTrue(onDestroy.contains("serviceJob"))
         assertTrue(onDestroy.contains("runCatching"))
         assertTrue(onDestroy.contains("finally"))
         assertTrue(onDestroy.contains("super.onDestroy()"))
+        assertTrue(serviceSource.contains("private const val DESTROY_CLEANUP_TIMEOUT_MS = 1_500L"))
+        assertTrue(serviceSource.contains("private val pipelineLifecycle = sharedPipelineLifecycle"))
     }
 
     @Test

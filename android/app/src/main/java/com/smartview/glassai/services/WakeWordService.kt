@@ -51,6 +51,8 @@ import com.smartview.glassai.services.voice.VoiceSessionTracker
 import com.smartview.glassai.services.wakeword.SherpaWakeWordEngine
 import com.smartview.glassai.services.wakeword.DetachedVoicePipeline
 import com.smartview.glassai.services.wakeword.VoicePipelineLifecycle
+import com.smartview.glassai.services.wakeword.VoicePipelineStopResult
+import com.smartview.glassai.services.wakeword.VoiceServiceStopController
 import com.smartview.glassai.services.wakeword.WakeWord
 import com.smartview.glassai.services.wakeword.WakeWordEngine
 import com.smartview.glassai.services.wakeword.WakeWordGate
@@ -61,6 +63,8 @@ import com.smartview.glassai.services.wakeword.WAKE_WORD_PREFS_NAME
 import com.smartview.glassai.services.wakeword.WAKE_WORD_STATUS_KEY
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -68,6 +72,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 
 internal fun dispatchWakeWord(
@@ -118,6 +123,9 @@ class WakeWordService : Service() {
         private const val DEBOUNCE_MS = 10_000L
         private const val TTS_INITIALIZATION_TIMEOUT_MS = 10_000L
         private const val TTS_UTTERANCE_TIMEOUT_MS = 30_000L
+        private const val DESTROY_CLEANUP_TIMEOUT_MS = 1_500L
+
+        private val sharedPipelineLifecycle = VoicePipelineLifecycle()
 
         const val ACTION_WAKE_WORD_DETECTED = "com.smartview.glassai.WAKE_WORD_DETECTED"
         const val EXTRA_WAKE_WORD = "wake_word"
@@ -129,9 +137,27 @@ class WakeWordService : Service() {
 
     private val gate = WakeWordGate(DEBOUNCE_MS)
     private val lifecycleLock = Any()
-    private val pipelineLifecycle = VoicePipelineLifecycle()
+    private val pipelineLifecycle = sharedPipelineLifecycle
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
+    private val teardownJob = SupervisorJob()
+    private val teardownScope = CoroutineScope(Dispatchers.IO + teardownJob)
+    private val destroyed = AtomicBoolean(false)
+    private val startGeneration = AtomicLong(0L)
+    private val stopController = VoiceServiceStopController(
+        scope = teardownScope,
+        mainDispatcher = Dispatchers.Main.immediate,
+        teardown = {
+            pipelineLifecycle.stop {
+                detachVoicePipeline(includeServiceJobs = false)
+            }
+        },
+        finish = { startId ->
+            if (!destroyed.get() && stopSelfResult(startId)) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            }
+        },
+    )
 
     @Volatile
     private var listening = false
@@ -141,6 +167,7 @@ class WakeWordService : Service() {
     private var captureEventsJob: Job? = null
     private var captureListeningJob: Job? = null
     private var gatewayStateJob: Job? = null
+    private var serviceResourcesDetached = false
 
     private lateinit var httpClient: OkHttpClient
     private lateinit var connectionStore: EncryptedAlayaConnectionStore
@@ -157,50 +184,65 @@ class WakeWordService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            startGeneration.incrementAndGet()
             publishListeningStatus(
                 status = WakeWordListeningStatus.STOPPED,
                 desiredEnabled = false,
             )
-            stopWakeWordDetection()
+            stopController.requestStop(startId)
             return START_NOT_STICKY
         }
 
         startForeground(NOTIFICATION_ID, createNotification())
-        val started = try {
+        val generation = startGeneration.incrementAndGet()
+        try {
             if (!::voiceRuntime.isInitialized) initializeVoiceRuntime()
-            runBlocking { pipelineLifecycle.start(::startWakeWordDetection) }
+            publishListeningStatus(WakeWordListeningStatus.STARTING)
+            val start = pipelineLifecycle.start {
+                if (destroyed.get() || startGeneration.get() != generation) {
+                    false
+                } else {
+                    startWakeWordDetection()
+                }
+            }
+            serviceScope.launch {
+                val started = runCatching { start.await() }.getOrDefault(false)
+                withContext(Dispatchers.Main.immediate) {
+                    if (destroyed.get() || startGeneration.get() != generation) return@withContext
+                    if (started) {
+                        publishListeningStatus(WakeWordListeningStatus.LISTENING)
+                    } else {
+                        publishListeningStatus(WakeWordListeningStatus.STOPPED)
+                        if (stopSelfResult(startId)) stopForeground(STOP_FOREGROUND_REMOVE)
+                    }
+                }
+            }
         } catch (error: Exception) {
             Log.e(TAG, "Failed to initialize wake word service", error)
             publishListeningStatus(WakeWordListeningStatus.STOPPED)
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            false
+            stopSelfResult(startId)
+            return START_NOT_STICKY
         }
-        return if (started) START_STICKY else START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onDestroy() {
+        destroyed.set(true)
+        startGeneration.incrementAndGet()
+        teardownJob.cancel()
         try {
-            runCatching {
+            val stopResult = runCatching {
                 runBlocking {
-                    runCatching {
-                        pipelineLifecycle.stop {
-                            detachVoicePipeline(includeServiceJobs = true, rootJob = serviceJob)
-                        }
-                    }
-                    if (::voiceRuntime.isInitialized) {
-                        runCatching { voiceRuntime.close() }
-                    } else {
-                        runCatching { if (::alayaGateway.isInitialized) alayaGateway.close() }
-                        runCatching { if (::ttsCoordinator.isInitialized) ttsCoordinator.destroy() }
+                    pipelineLifecycle.stop(timeoutMs = DESTROY_CLEANUP_TIMEOUT_MS) {
+                        detachVoicePipeline(includeServiceJobs = true, rootJob = serviceJob)
                     }
                 }
+            }.getOrNull()
+            if (stopResult is VoicePipelineStopResult.DeferredCleanup) {
+                Log.w(TAG, "Voice pipeline cleanup deferred until the audio producer exits")
             }
             runCatching { publishListeningStatus(WakeWordListeningStatus.STOPPED) }
-            if (::httpClient.isInitialized) {
-                runCatching { httpClient.connectionPool.evictAll() }
-                runCatching { httpClient.dispatcher.executorService.shutdown() }
-            }
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         } finally {
             super.onDestroy()
@@ -325,19 +367,14 @@ class WakeWordService : Service() {
 
     private fun startWakeWordDetection(): Boolean = synchronized(lifecycleLock) {
         if (listening) {
-            publishListeningStatus(WakeWordListeningStatus.LISTENING)
             return@synchronized true
         }
-
-        publishListeningStatus(WakeWordListeningStatus.STARTING)
 
         if (
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             Log.e(TAG, "Microphone permission not granted")
-            publishListeningStatus(WakeWordListeningStatus.STOPPED)
-            stopSelf()
             return@synchronized false
         }
 
@@ -357,16 +394,12 @@ class WakeWordService : Service() {
             captureEventsJob = serviceScope.launch { collectCaptureEvents(commandCapture) }
             captureListeningJob = serviceScope.launch { commandCapture.startListening() }
             Log.i(TAG, "Single phone microphone wake/command pipeline started")
-            publishListeningStatus(WakeWordListeningStatus.LISTENING)
             true
         } catch (error: Exception) {
             Log.e(TAG, "Failed to start wake word detection", error)
             listening = false
             if (engine === wakeWordEngine) engine = null
             wakeWordEngine?.runCatching { close() }
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            publishListeningStatus(WakeWordListeningStatus.STOPPED)
-            stopSelf()
             false
         }
     }
@@ -406,15 +439,6 @@ class WakeWordService : Service() {
         },
     )
 
-    private fun stopWakeWordDetection() {
-        runBlocking {
-            pipelineLifecycle.stop { detachVoicePipeline(includeServiceJobs = false) }
-        }
-        publishListeningStatus(WakeWordListeningStatus.STOPPED)
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-    }
-
     private fun detachVoicePipeline(
         includeServiceJobs: Boolean,
         rootJob: Job? = null,
@@ -436,12 +460,44 @@ class WakeWordService : Service() {
             if (includeServiceJobs) gatewayStateJob = null
             capture = null
             engine = null
+            val unblockActions = buildList {
+                detachedCapture?.let { commandCapture ->
+                    add { commandCapture.requestMicrophoneStop() }
+                }
+            }
+            val closeActions = buildList<suspend () -> Unit> {
+                detachedCapture?.let { commandCapture ->
+                    add { commandCapture.stop() }
+                }
+                detachedEngine?.let { wakeWordEngine ->
+                    add { wakeWordEngine.close() }
+                }
+                if (includeServiceJobs && !serviceResourcesDetached) {
+                    serviceResourcesDetached = true
+                    if (::voiceRuntime.isInitialized) {
+                        val runtime = voiceRuntime
+                        add { runtime.close() }
+                    } else {
+                        if (::alayaGateway.isInitialized) {
+                            val gateway = alayaGateway
+                            add { gateway.close() }
+                        }
+                        if (::ttsCoordinator.isInitialized) {
+                            val tts = ttsCoordinator
+                            add { tts.destroy() }
+                        }
+                    }
+                    if (::httpClient.isInitialized) {
+                        val client = httpClient
+                        add { client.connectionPool.evictAll() }
+                        add { client.dispatcher.executorService.shutdown() }
+                    }
+                }
+            }
             DetachedVoicePipeline(
+                unblockActions = unblockActions,
                 jobs = jobs,
-                closeActions = listOf(
-                    { detachedCapture?.stop() },
-                    { detachedEngine?.close() },
-                ),
+                closeActions = closeActions,
             )
         }
 
