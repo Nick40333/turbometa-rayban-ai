@@ -1,0 +1,114 @@
+package com.smartview.glassai.alaya
+
+import com.google.gson.Gson
+import com.google.gson.JsonParseException
+import com.google.gson.annotations.SerializedName
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import java.io.IOException
+
+data class PairingTarget(val gatewayHttpBase: HttpUrl, val code: String)
+
+data class AlayaCredentials(
+    val deviceToken: String,
+    val instanceId: String,
+    val deviceName: String,
+    val createdAt: Long,
+    val gatewayHttpBase: HttpUrl,
+)
+
+enum class PairingFailure { EXPIRED, REJECTED, NETWORK, MALFORMED_RESPONSE, SERVER }
+
+class PairingException(val reason: PairingFailure) : Exception("Alaya pairing failed: $reason")
+
+object AlayaPairingParser {
+    fun parse(raw: String): PairingTarget {
+        val url = raw.trim().toHttpUrlOrNull() ?: throw IllegalArgumentException("Invalid pairing URL")
+        require(url.scheme == "https" || (url.scheme == "http" && isPrivateCleartextHost(url.host))) {
+            "Pairing URL must use HTTPS unless it targets a private or loopback host"
+        }
+        val code = url.queryParameter("code")?.trim().orEmpty()
+        require(code.isNotEmpty()) { "Pairing URL is missing code" }
+        val base = url.newBuilder().encodedPath("/").query(null).fragment(null).build()
+        return PairingTarget(base, code)
+    }
+
+    private fun isPrivateCleartextHost(host: String): Boolean {
+        if (host.equals("localhost", ignoreCase = true)) return true
+        val octets = host.split('.').mapNotNull(String::toIntOrNull)
+        if (octets.size != 4 || octets.any { it !in 0..255 }) return false
+        return octets[0] == 10 ||
+            octets[0] == 127 ||
+            (octets[0] == 172 && octets[1] in 16..31) ||
+            (octets[0] == 192 && octets[1] == 168)
+    }
+}
+
+class AlayaPairingClient(
+    private val httpClient: OkHttpClient,
+    private val gson: Gson = Gson(),
+) {
+    suspend fun bind(target: PairingTarget, deviceName: String): Result<AlayaCredentials> = withContext(Dispatchers.IO) {
+        runCatching {
+            val endpoint = target.gatewayHttpBase.newBuilder().addPathSegments("pair/bind").build()
+            val body = gson.toJson(BindRequest(target.code, deviceName))
+                .toRequestBody(JSON_MEDIA_TYPE)
+            val request = Request.Builder().url(endpoint).post(body).build()
+            try {
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) throw PairingException(response.toPairingFailure())
+                    val payload = response.body?.string().orEmpty()
+                    val parsed = try {
+                        gson.fromJson(payload, BindResponse::class.java)
+                    } catch (_: JsonParseException) {
+                        null
+                    }
+                    if (parsed == null || parsed.deviceToken.isNullOrBlank() || parsed.instanceId.isNullOrBlank() ||
+                        parsed.deviceName.isNullOrBlank() || parsed.createdAt == null
+                    ) {
+                        throw PairingException(PairingFailure.MALFORMED_RESPONSE)
+                    }
+                    AlayaCredentials(
+                        deviceToken = parsed.deviceToken,
+                        instanceId = parsed.instanceId,
+                        deviceName = parsed.deviceName,
+                        createdAt = parsed.createdAt,
+                        gatewayHttpBase = target.gatewayHttpBase,
+                    )
+                }
+            } catch (error: PairingException) {
+                throw error
+            } catch (_: IOException) {
+                throw PairingException(PairingFailure.NETWORK)
+            }
+        }
+    }
+
+    private fun okhttp3.Response.toPairingFailure(): PairingFailure = when (code) {
+        404, 410 -> PairingFailure.EXPIRED
+        401, 403 -> PairingFailure.REJECTED
+        else -> PairingFailure.SERVER
+    }
+
+    private data class BindRequest(
+        @SerializedName("code") val code: String,
+        @SerializedName("device_name") val deviceName: String,
+    )
+
+    private data class BindResponse(
+        @SerializedName("device_token") val deviceToken: String?,
+        @SerializedName("instance_id") val instanceId: String?,
+        @SerializedName("device_name") val deviceName: String?,
+        @SerializedName("created_at") val createdAt: Long?,
+    )
+
+    private companion object {
+        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}
