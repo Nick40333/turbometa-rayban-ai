@@ -31,46 +31,55 @@ class AlayaConversationClient(
     private val gateway: AlayaGatewayClient,
     private val requestTimeoutMs: Long = 60_000,
 ) : AlayaConversation {
-    override fun send(conversationId: String, text: String): Flow<AlayaConversationEvent> = channelFlow {
-        var attempt = 0
-        while (true) {
-            try {
-                val response = try {
-                    withTimeout(requestTimeoutMs) {
-                        coroutineScope {
-                            val responseText = StringBuilder()
-                            val events = async(start = CoroutineStart.UNDISPATCHED) {
-                                gateway.chatEvents(conversationId).takeWhile { event ->
-                                    when (event) {
-                                        is AlayaChatEvent.TextDelta -> {
-                                            responseText.append(event.text)
-                                            send(AlayaConversationEvent.Delta(event.text))
-                                            true
+    override fun send(conversationId: String, text: String): Flow<AlayaConversationEvent> {
+        require(!conversationId.startsWith(TRACKING_PREFIX)) {
+            "User conversationId must not use the reserved tracking- prefix"
+        }
+        return channelFlow {
+            var attempt = 0
+            var emittedDelta = false
+            while (true) {
+                try {
+                    val response = try {
+                        withTimeout(requestTimeoutMs) {
+                            coroutineScope {
+                                val responseText = StringBuilder()
+                                val events = async(start = CoroutineStart.UNDISPATCHED) {
+                                    gateway.chatEvents(conversationId).takeWhile { event ->
+                                        when (event) {
+                                            is AlayaChatEvent.TextDelta -> {
+                                                responseText.append(event.text)
+                                                emittedDelta = true
+                                                send(AlayaConversationEvent.Delta(event.text))
+                                                true
+                                            }
+                                            is AlayaChatEvent.Done -> false
+                                            is AlayaChatEvent.Error -> throw GatewayProtocolError(event.message)
                                         }
-                                        is AlayaChatEvent.Done -> false
-                                        is AlayaChatEvent.Error -> throw GatewayProtocolError(event.message)
-                                    }
-                                }.collect()
+                                    }.collect()
+                                }
+                                gateway.request(
+                                    method = "chat.send",
+                                    params = mapOf("conversationId" to conversationId, "text" to text),
+                                    timeoutMs = requestTimeoutMs,
+                                )
+                                events.await()
+                                responseText.toString()
                             }
-                            gateway.request(
-                                method = "chat.send",
-                                params = mapOf("conversationId" to conversationId, "text" to text),
-                                timeoutMs = requestTimeoutMs,
-                            )
-                            events.await()
-                            responseText.toString()
                         }
+                    } catch (_: TimeoutCancellationException) {
+                        throw GatewayRequestTimeout("chat.send")
                     }
-                } catch (_: TimeoutCancellationException) {
-                    throw GatewayRequestTimeout("chat.send")
-                }
-                send(AlayaConversationEvent.Completed(response))
-                break
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
-                if ((error is GatewayRequestTimeout || error is GatewayDisconnected) && attempt == 0) {
-                    attempt++
-                    if (error is GatewayDisconnected) {
+                    send(AlayaConversationEvent.Completed(response))
+                    break
+                } catch (error: Throwable) {
+                    if (error is CancellationException) throw error
+                    if (
+                        !emittedDelta &&
+                        (error is GatewayRequestTimeout || error is GatewayDisconnected) &&
+                        attempt == 0
+                    ) {
+                        attempt++
                         try {
                             gateway.reconnect()
                         } catch (reconnectError: Throwable) {
@@ -78,33 +87,43 @@ class AlayaConversationClient(
                             send(AlayaConversationEvent.Failed(reconnectError))
                             break
                         }
+                        continue
                     }
-                    continue
+                    send(AlayaConversationEvent.Failed(error))
+                    break
                 }
-                send(AlayaConversationEvent.Failed(error))
-                break
             }
         }
     }
 
     override suspend fun sendTrackingPrompt(eventId: String, prompt: String) {
-        val conversationId = "tracking-$eventId"
-        coroutineScope {
-            val events = async(start = CoroutineStart.UNDISPATCHED) {
-                gateway.chatEvents(conversationId).takeWhile { event ->
-                    when (event) {
-                        is AlayaChatEvent.TextDelta -> true
-                        is AlayaChatEvent.Done -> false
-                        is AlayaChatEvent.Error -> throw GatewayProtocolError(event.message)
+        val conversationId = "$TRACKING_PREFIX$eventId"
+        try {
+            withTimeout(requestTimeoutMs) {
+                coroutineScope {
+                    val events = async(start = CoroutineStart.UNDISPATCHED) {
+                        gateway.chatEvents(conversationId).takeWhile { event ->
+                            when (event) {
+                                is AlayaChatEvent.TextDelta -> true
+                                is AlayaChatEvent.Done -> false
+                                is AlayaChatEvent.Error -> throw GatewayProtocolError(event.message)
+                            }
+                        }.collect()
                     }
-                }.collect()
+                    gateway.request(
+                        method = "chat.send",
+                        params = mapOf("conversationId" to conversationId, "text" to prompt),
+                        timeoutMs = requestTimeoutMs,
+                    )
+                    events.await()
+                }
             }
-            gateway.request(
-                method = "chat.send",
-                params = mapOf("conversationId" to conversationId, "text" to prompt),
-                timeoutMs = requestTimeoutMs,
-            )
-            events.await()
+        } catch (_: TimeoutCancellationException) {
+            throw GatewayRequestTimeout("chat.send")
         }
+    }
+
+    private companion object {
+        const val TRACKING_PREFIX = "tracking-"
     }
 }

@@ -4,9 +4,12 @@ import com.google.gson.JsonParser
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -19,6 +22,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class AlayaGatewayClientTest {
     private lateinit var server: MockWebServer
@@ -143,11 +148,97 @@ class AlayaGatewayClientTest {
         assertTrue(runCatching { client.request("close-me", emptyMap<String, String>(), 2_000) }.isFailure)
     }
 
+    @Test fun `late close from previous socket cannot break reconnected socket`() = runBlocking {
+        val firstServerSocket = AtomicReference<WebSocket>()
+        server.enqueue(webSocket(replyToPeerClose = false) { ws, frame ->
+            firstServerSocket.compareAndSet(null, ws)
+            if (frame["method"]?.asString == "connect") {
+                hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+            }
+        })
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+                "ping" -> ws.send(
+                    """{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{"value":"new"}}""",
+                )
+            }
+        })
+        client.connect(credentials(), "local-1")
+
+        client.reconnect()
+        checkNotNull(firstServerSocket.get()).close(1000, "late old close")
+        delay(100)
+
+        assertEquals(AlayaConnectionState.READY, client.state.value)
+        assertEquals("new", client.request("ping", emptyMap<String, String>(), 500).asJsonObject["value"].asString)
+    }
+
+    @Test fun `concurrent reconnects are serialized without overwriting completion`() = runBlocking {
+        val connections = AtomicInteger()
+        repeat(3) {
+            server.enqueue(webSocket { ws, frame ->
+                if (frame["method"]?.asString == "connect") {
+                    connections.incrementAndGet()
+                    hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+                }
+            })
+        }
+        client.connect(credentials(), "local-1")
+
+        withTimeout(2_000) {
+            coroutineScope {
+                val first = async { client.reconnect() }
+                val second = async { client.reconnect() }
+                first.await()
+                second.await()
+            }
+        }
+
+        assertEquals(3, connections.get())
+        assertEquals(AlayaConnectionState.READY, client.state.value)
+    }
+
+    @Test fun `slow collector receives burst beyond shared flow buffer in order`() = runBlocking {
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+                "chat.send" -> {
+                    repeat(100) {
+                        ws.send("""{"type":"event","event":"chat","payload":{"type":"text_delta","conversationId":"burst","text":"x"}}""")
+                    }
+                    ws.send("""{"type":"event","event":"chat","payload":{"type":"done","conversationId":"burst"}}""")
+                    ws.send("""{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{}}""")
+                }
+            }
+        })
+        client.connect(credentials(), "local-1")
+
+        coroutineScope {
+            val events = async(start = CoroutineStart.UNDISPATCHED) {
+                withTimeout(3_000) {
+                    client.chatEvents("burst").onEach { delay(5) }.take(101).toList()
+                }
+            }
+            client.request(
+                "chat.send",
+                mapOf("conversationId" to "burst", "text" to "burst"),
+                500,
+            )
+            val result = events.await()
+            assertEquals(100, result.filterIsInstance<AlayaChatEvent.TextDelta>().size)
+            assertTrue(result.last() is AlayaChatEvent.Done)
+        }
+    }
+
     private fun credentials() = AlayaCredentials(
         "device-token", "instance", "phone", 1, server.url("/"),
     )
 
-    private fun webSocket(onFrame: (WebSocket, com.google.gson.JsonObject) -> Unit): MockResponse =
+    private fun webSocket(
+        replyToPeerClose: Boolean = true,
+        onFrame: (WebSocket, com.google.gson.JsonObject) -> Unit,
+    ): MockResponse =
         MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 ws.send("""{"type":"event","event":"connect.challenge","payload":{"nonce":"n1","protocolMin":3,"protocolMax":3},"seq":1}""")
@@ -158,7 +249,7 @@ class AlayaGatewayClientTest {
             }
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
-                ws.close(code, null)
+                if (replyToPeerClose) ws.close(code, null)
             }
         })
 

@@ -3,8 +3,10 @@ package com.smartview.glassai.services.voice
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.smartview.glassai.alaya.AlayaCredentials
+import com.smartview.glassai.alaya.GatewayClosed
 import com.smartview.glassai.alaya.AlayaGatewayClient
 import com.smartview.glassai.alaya.GatewayProtocolError
+import com.smartview.glassai.alaya.GatewayRequestTimeout
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CompletableDeferred
@@ -20,6 +22,7 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.TimeUnit
@@ -81,7 +84,14 @@ class AlayaConversationClientTest {
         server.enqueue(webSocket { ws, frame ->
             when (frame["method"]?.asString) {
                 "connect" -> hello(ws, frame["id"].asLong)
-                "chat.send" -> if (sends.incrementAndGet() == 2) {
+                "chat.send" -> sends.incrementAndGet()
+            }
+        })
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong)
+                "chat.send" -> {
+                    sends.incrementAndGet()
                     chatEvent(ws, "text_delta", "s-timeout", "恢复")
                     chatEvent(ws, "done", "s-timeout")
                     ws.send("""{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{}}""")
@@ -109,12 +119,19 @@ class AlayaConversationClientTest {
             when (frame["method"]?.asString) {
                 "connect" -> hello(ws, frame["id"].asLong)
                 "chat.send" -> {
-                    val sendNumber = sends.incrementAndGet()
+                    sends.incrementAndGet()
                     ws.send("""{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{}}""")
-                    if (sendNumber == 2) {
-                        chatEvent(ws, "text_delta", "s-no-done", "完成")
-                        chatEvent(ws, "done", "s-no-done")
-                    }
+                }
+            }
+        })
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong)
+                "chat.send" -> {
+                    sends.incrementAndGet()
+                    ws.send("""{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{}}""")
+                    chatEvent(ws, "text_delta", "s-no-done", "完成")
+                    chatEvent(ws, "done", "s-no-done")
                 }
             }
         })
@@ -135,6 +152,12 @@ class AlayaConversationClientTest {
                 "chat.send" -> sends.incrementAndGet()
             }
         })
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong)
+                "chat.send" -> sends.incrementAndGet()
+            }
+        })
         gateway.connect(credentials(), "local-1")
         val client = AlayaConversationClient(gateway, requestTimeoutMs = 50)
 
@@ -143,6 +166,50 @@ class AlayaConversationClientTest {
         assertEquals(2, sends.get())
         assertEquals(1, events.size)
         assertTrue(events.single() is AlayaConversationEvent.Failed)
+    }
+
+    @Test fun `zero delta timeout retries on a new socket isolated from late events`() = runBlocking {
+        val firstSocketSends = AtomicInteger()
+        val connections = AtomicInteger()
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> {
+                    connections.incrementAndGet()
+                    hello(ws, frame["id"].asLong)
+                }
+                "chat.send" -> if (firstSocketSends.incrementAndGet() == 2) {
+                    chatEvent(ws, "text_delta", "s-late", "旧响应")
+                    chatEvent(ws, "done", "s-late")
+                    ws.send("""{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{}}""")
+                }
+            }
+        })
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> {
+                    connections.incrementAndGet()
+                    hello(ws, frame["id"].asLong)
+                }
+                "chat.send" -> {
+                    chatEvent(ws, "text_delta", "s-late", "新响应")
+                    chatEvent(ws, "done", "s-late")
+                    ws.send("""{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{}}""")
+                }
+            }
+        })
+        gateway.connect(credentials(), "local-1")
+        val client = AlayaConversationClient(gateway, requestTimeoutMs = 50)
+
+        val events = withTimeout(2_000) { client.send("s-late", "重试").toList() }
+
+        assertEquals(2, connections.get())
+        assertEquals(
+            listOf(
+                AlayaConversationEvent.Delta("新响应"),
+                AlayaConversationEvent.Completed("新响应"),
+            ),
+            events,
+        )
     }
 
     @Test fun `protocol rejection fails without retry`() = runBlocking {
@@ -243,6 +310,120 @@ class AlayaConversationClientTest {
             ),
             withTimeout(2_000) { userEvents.await() },
         )
+    }
+
+    @Test fun `tracking times out when request is accepted without done`() = runBlocking {
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong)
+                "chat.send" -> ws.send(
+                    """{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{}}""",
+                )
+            }
+        })
+        gateway.connect(credentials(), "local-1")
+        val client = AlayaConversationClient(gateway, requestTimeoutMs = 50)
+
+        val error = withTimeout(2_000) {
+            runCatching { client.sendTrackingPrompt("no-done", "track") }.exceptionOrNull()
+        }
+
+        assertTrue(error is GatewayRequestTimeout)
+    }
+
+    @Test fun `tracking times out when socket disconnects after ack`() = runBlocking {
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong)
+                "chat.send" -> {
+                    ws.send("""{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{}}""")
+                    ws.close(1011, "disconnect after ack")
+                }
+            }
+        })
+        gateway.connect(credentials(), "local-1")
+        val client = AlayaConversationClient(gateway, requestTimeoutMs = 50)
+
+        val error = withTimeout(2_000) {
+            runCatching { client.sendTrackingPrompt("disconnect", "track") }.exceptionOrNull()
+        }
+
+        assertTrue(error is GatewayRequestTimeout)
+    }
+
+    @Test fun `partial delta followed by disconnect fails without retry`() = runBlocking {
+        val sends = AtomicInteger()
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong)
+                "chat.send" -> {
+                    sends.incrementAndGet()
+                    chatEvent(ws, "text_delta", "s-partial", "部分")
+                    ws.close(1011, "disconnect after delta")
+                }
+            }
+        })
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong)
+                "chat.send" -> {
+                    sends.incrementAndGet()
+                    chatEvent(ws, "text_delta", "s-partial", "不应重试")
+                    chatEvent(ws, "done", "s-partial")
+                    ws.send("""{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{}}""")
+                }
+            }
+        })
+        gateway.connect(credentials(), "local-1")
+        val client = AlayaConversationClient(gateway, requestTimeoutMs = 500)
+
+        val events = withTimeout(2_000) { client.send("s-partial", "继续").toList() }
+
+        assertEquals(1, sends.get())
+        assertEquals("部分", (events.first() as AlayaConversationEvent.Delta).text)
+        assertTrue(events.last() is AlayaConversationEvent.Failed)
+    }
+
+    @Test fun `user conversation rejects tracking namespace`() {
+        val client = AlayaConversationClient(gateway)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            client.send("tracking-user", "不允许")
+        }
+    }
+
+    @Test fun `explicit close during send does not reconnect`() = runBlocking {
+        val sends = AtomicInteger()
+        val requestReceived = CompletableDeferred<Unit>()
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong)
+                "chat.send" -> {
+                    sends.incrementAndGet()
+                    requestReceived.complete(Unit)
+                }
+            }
+        })
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong)
+                "chat.send" -> sends.incrementAndGet()
+            }
+        })
+        gateway.connect(credentials(), "local-1")
+        val client = AlayaConversationClient(gateway, requestTimeoutMs = 500)
+        val result = async(start = CoroutineStart.UNDISPATCHED) {
+            client.send("s-close", "关闭").toList()
+        }
+        withTimeout(2_000) { requestReceived.await() }
+
+        gateway.close()
+        val events = withTimeout(2_000) { result.await() }
+        val reconnectError = runCatching { gateway.reconnect() }.exceptionOrNull()
+
+        assertEquals(1, sends.get())
+        assertTrue((events.single() as AlayaConversationEvent.Failed).cause is GatewayClosed)
+        assertTrue(reconnectError is GatewayClosed)
     }
 
     private fun credentials() = AlayaCredentials(
