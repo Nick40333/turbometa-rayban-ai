@@ -8,10 +8,41 @@ import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
 import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 
-class SherpaWakeWordEngine(assets: AssetManager) : WakeWordEngine {
-    private val spotter = KeywordSpotter(assets, config)
+class SherpaWakeWordEngine(
+    assets: AssetManager,
+    config: SherpaWakeWordConfig = SherpaWakeWordConfig.DEFAULT,
+) : WakeWordEngine {
+    private val spotter = KeywordSpotter(
+        assets,
+        KeywordSpotterConfig(
+            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+            modelConfig = OnlineModelConfig(
+                transducer = OnlineTransducerModelConfig(
+                    encoder = "kws-zh-en/encoder.int8.onnx",
+                    decoder = "kws-zh-en/decoder.onnx",
+                    joiner = "kws-zh-en/joiner.int8.onnx",
+                ),
+                tokens = "kws-zh-en/tokens.txt",
+                numThreads = 1,
+                modelType = "zipformer2",
+            ),
+            keywordsFile = "kws-zh-en/keywords.txt",
+            maxActivePaths = config.maxActivePaths,
+            keywordsScore = config.keywordsScore,
+            keywordsThreshold = config.keywordsThreshold,
+            numTrailingBlanks = 2,
+        ),
+    )
     private val stream = spotter.createStream()
     private var closed = false
+
+    init {
+        Log.i(
+            TAG,
+            "Wake word engine initialized score=${config.keywordsScore}, " +
+                "threshold=${config.keywordsThreshold}, maxActivePaths=${config.maxActivePaths}",
+        )
+    }
 
     override fun accept(samples: FloatArray): WakeWord? {
         check(!closed) { "Wake word engine is closed" }
@@ -44,24 +75,5 @@ class SherpaWakeWordEngine(assets: AssetManager) : WakeWordEngine {
     private companion object {
         const val TAG = "SherpaWakeWordEngine"
         const val SAMPLE_RATE = 16_000
-
-        val config = KeywordSpotterConfig(
-            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
-            modelConfig = OnlineModelConfig(
-                transducer = OnlineTransducerModelConfig(
-                    encoder = "kws-zh-en/encoder.int8.onnx",
-                    decoder = "kws-zh-en/decoder.onnx",
-                    joiner = "kws-zh-en/joiner.int8.onnx",
-                ),
-                tokens = "kws-zh-en/tokens.txt",
-                numThreads = 1,
-                modelType = "zipformer2",
-            ),
-            keywordsFile = "kws-zh-en/keywords.txt",
-            maxActivePaths = 4,
-            keywordsScore = 1.5f,
-            keywordsThreshold = 0.25f,
-            numTrailingBlanks = 2,
-        )
     }
 }
