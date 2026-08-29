@@ -25,4 +25,10 @@ class VoiceShortcutRegistryTest {
         val custom = listOf(VoiceShortcut("直播", VoiceActionId.LEAN_EAT))
         assertEquals(VoiceActionId.LIVE_STREAM, VoiceShortcutRegistry(custom).resolve("直播"))
     }
+
+    @Test
+    fun `custom exact phrase takes precedence over built-in synonym`() {
+        val custom = listOf(VoiceShortcut("识图", VoiceActionId.LEAN_EAT))
+        assertEquals(VoiceActionId.LEAN_EAT, VoiceShortcutRegistry(custom).resolve("识图"))
+    }
 }
