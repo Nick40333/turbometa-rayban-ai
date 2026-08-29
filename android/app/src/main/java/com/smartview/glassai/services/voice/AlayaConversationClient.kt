@@ -76,7 +76,7 @@ class AlayaConversationClient(
                     if (error is CancellationException) throw error
                     if (
                         !emittedDelta &&
-                        (error is GatewayRequestTimeout || error is GatewayDisconnected) &&
+                        error is GatewayDisconnected &&
                         attempt == 0
                     ) {
                         attempt++

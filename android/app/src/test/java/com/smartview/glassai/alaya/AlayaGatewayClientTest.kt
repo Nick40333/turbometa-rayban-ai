@@ -2,13 +2,18 @@ package com.smartview.glassai.alaya
 
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -18,10 +23,12 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -229,6 +236,113 @@ class AlayaGatewayClientTest {
             assertEquals(100, result.filterIsInstance<AlayaChatEvent.TextDelta>().size)
             assertTrue(result.last() is AlayaChatEvent.Done)
         }
+    }
+
+    @Test fun `disconnect reconnect drops late events queued by old socket`() = runBlocking {
+        val blockerObserved = CompletableDeferred<Unit>()
+        val releaseSlowCollector = CompletableDeferred<Unit>()
+        val lateEventsSent = AtomicInteger()
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+                "chat.send" -> {
+                    ws.send("""{"type":"event","event":"chat","payload":{"type":"text_delta","conversationId":"blocker","text":"block"}}""")
+                    runBlocking { withTimeout(2_000) { blockerObserved.await() } }
+                    if (ws.send("""{"type":"event","event":"chat","payload":{"type":"text_delta","conversationId":"late","text":"old"}}""")) {
+                        lateEventsSent.incrementAndGet()
+                    }
+                    if (ws.send("""{"type":"event","event":"chat","payload":{"type":"done","conversationId":"late"}}""")) {
+                        lateEventsSent.incrementAndGet()
+                    }
+                    ws.close(1011, "disconnect with queued events")
+                }
+            }
+        })
+        server.enqueue(webSocket { ws, frame ->
+            when (frame["method"]?.asString) {
+                "connect" -> hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+                "chat.send" -> {
+                    ws.send("""{"type":"event","event":"chat","payload":{"type":"text_delta","conversationId":"late","text":"new"}}""")
+                    ws.send("""{"type":"event","event":"chat","payload":{"type":"done","conversationId":"late"}}""")
+                    ws.send("""{"type":"res","id":${frame["id"].asLong},"ok":true,"payload":{}}""")
+                }
+            }
+        })
+        client.connect(credentials(), "local-1")
+        val slowCollector = launch(start = CoroutineStart.UNDISPATCHED) {
+            client.chatEvents(null).collect { event ->
+                if (event.conversationId == "blocker") {
+                    blockerObserved.complete(Unit)
+                    releaseSlowCollector.await()
+                }
+            }
+        }
+
+        try {
+            assertTrue(
+                runCatching {
+                    client.request(
+                        "chat.send",
+                        mapOf("conversationId" to "late", "text" to "first"),
+                        500,
+                    )
+                }.exceptionOrNull() is GatewayDisconnected,
+            )
+            client.reconnect()
+            coroutineScope {
+                val events = async(start = CoroutineStart.UNDISPATCHED) {
+                    withTimeout(2_000) { client.chatEvents("late").take(2).toList() }
+                }
+                releaseSlowCollector.complete(Unit)
+                client.request(
+                    "chat.send",
+                    mapOf("conversationId" to "late", "text" to "second"),
+                    500,
+                )
+                assertEquals(
+                    listOf(AlayaChatEvent.TextDelta("late", "new"), AlayaChatEvent.Done("late")),
+                    events.await(),
+                )
+            }
+        } finally {
+            releaseSlowCollector.complete(Unit)
+            slowCollector.cancel()
+        }
+        assertEquals(2, lateEventsSent.get())
+    }
+
+    @Test fun `failure cleanup and reconnect publication share one critical section`() = runBlocking {
+        val firstServerSocket = AtomicReference<WebSocket>()
+        val failureEntered = CountDownLatch(1)
+        val releaseFailure = CountDownLatch(1)
+        server.enqueue(webSocket { ws, frame ->
+            firstServerSocket.compareAndSet(null, ws)
+            if (frame["method"]?.asString == "connect") {
+                hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+            }
+        })
+        server.enqueue(webSocket { ws, frame ->
+            if (frame["method"]?.asString == "connect") {
+                hello(ws, frame["id"].asLong, listOf("glasses.vision", "chat.send"))
+            }
+        })
+        client.connect(credentials(), "local-1")
+        client.beforeFailureStateCommit = {
+            failureEntered.countDown()
+            releaseFailure.await(5, TimeUnit.SECONDS)
+        }
+
+        checkNotNull(firstServerSocket.get()).close(1011, "controlled old failure")
+        assertTrue(withContext(Dispatchers.IO) { failureEntered.await(2, TimeUnit.SECONDS) })
+        val reconnect = async(Dispatchers.IO) { client.reconnect() }
+        try {
+            delay(100)
+            assertFalse(reconnect.isCompleted)
+        } finally {
+            releaseFailure.countDown()
+        }
+        withTimeout(2_000) { reconnect.await() }
+        assertEquals(AlayaConnectionState.READY, client.state.value)
     }
 
     private fun credentials() = AlayaCredentials(
