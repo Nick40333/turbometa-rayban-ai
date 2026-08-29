@@ -12,6 +12,17 @@
     <string name="lean_eat">LeanEat</string>
     <string name="settings">设置</string>
     <string name="vision_recognition">视觉识别</string>
+    <string name="voice_shortcuts_title">自定义语音快捷指令</string>
+    <string name="voice_shortcuts_empty">暂无自定义语音快捷指令</string>
+    <string name="voice_shortcuts_phrase">语音短语</string>
+    <string name="voice_shortcuts_action">动作</string>
+    <string name="voice_shortcuts_save">保存快捷指令</string>
+    <string name="voice_shortcuts_delete">删除快捷指令</string>
+    <string name="voice_action_quick_vision">快速识图</string>
+    <string name="voice_action_live_ai">实时对话</string>
+    <string name="voice_action_lean_eat">食物记录</string>
+    <string name="voice_action_word_learn">单词学习</string>
+    <string name="voice_action_live_stream">直播</string>
 
     <!-- Home Screen -->
     <string name="home_welcome">欢迎使用 TurboMeta</string>

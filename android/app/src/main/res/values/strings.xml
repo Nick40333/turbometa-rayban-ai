@@ -12,6 +12,17 @@
     <string name="lean_eat">LeanEat</string>
     <string name="settings">Settings</string>
     <string name="vision_recognition">Vision</string>
+    <string name="voice_shortcuts_title">Custom voice shortcuts</string>
+    <string name="voice_shortcuts_empty">No custom voice shortcuts yet</string>
+    <string name="voice_shortcuts_phrase">Voice phrase</string>
+    <string name="voice_shortcuts_action">Action</string>
+    <string name="voice_shortcuts_save">Save shortcut</string>
+    <string name="voice_shortcuts_delete">Delete shortcut</string>
+    <string name="voice_action_quick_vision">Quick Vision</string>
+    <string name="voice_action_live_ai">Live AI</string>
+    <string name="voice_action_lean_eat">LeanEat</string>
+    <string name="voice_action_word_learn">WordLearn</string>
+    <string name="voice_action_live_stream">Live Stream</string>
 
     <!-- Home Screen -->
     <string name="home_welcome">Welcome to TurboMeta</string>

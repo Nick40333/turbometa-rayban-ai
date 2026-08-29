@@ -48,6 +48,9 @@ import com.smartview.glassai.managers.AppLanguage
 import com.smartview.glassai.managers.LiveAIProvider
 import com.smartview.glassai.managers.OpenRouterModel
 import com.smartview.glassai.services.WakeWordService
+import com.smartview.glassai.services.voice.DataStoreVoiceShortcutStore
+import com.smartview.glassai.services.voice.VoiceActionId
+import com.smartview.glassai.services.voice.normalizeVoicePhrase
 import com.smartview.glassai.services.wakeword.WakeWordListeningStatus
 import com.smartview.glassai.services.wakeword.WakeWordSettingsState
 import com.smartview.glassai.services.wakeword.WAKE_WORD_ENABLED_KEY
@@ -59,6 +62,7 @@ import com.smartview.glassai.utils.AIModel
 import com.smartview.glassai.utils.OutputLanguage
 import com.smartview.glassai.utils.StreamQuality
 import com.smartview.glassai.viewmodels.SettingsViewModel
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -70,6 +74,12 @@ fun SettingsScreen(
     onNavigateToLiveAIMode: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val voiceShortcutStore = remember(context) { DataStoreVoiceShortcutStore(context) }
+    val customVoiceShortcuts by voiceShortcutStore.observe().collectAsState(initial = emptyList())
+    val voiceShortcutScope = rememberCoroutineScope()
+    var customShortcutPhrase by remember { mutableStateOf("") }
+    var customShortcutAction by remember { mutableStateOf(VoiceActionId.QUICK_VISION) }
+    var isVoiceActionMenuExpanded by remember { mutableStateOf(false) }
 
     // Provider states
     val visionProvider by viewModel.visionProvider.collectAsState()
@@ -392,6 +402,109 @@ fun SettingsScreen(
                 )
             }
 
+            SettingsSection(title = stringResource(R.string.voice_shortcuts_title)) {
+                if (customVoiceShortcuts.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.voice_shortcuts_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                        modifier = Modifier.padding(AppSpacing.medium),
+                    )
+                } else {
+                    customVoiceShortcuts.forEach { shortcut ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    start = AppSpacing.medium,
+                                    top = AppSpacing.small,
+                                    end = AppSpacing.small,
+                                    bottom = AppSpacing.small,
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(shortcut.phrase, style = MaterialTheme.typography.bodyLarge)
+                                Text(
+                                    text = voiceActionLabel(shortcut.action),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                                )
+                            }
+                            IconButton(
+                                onClick = { voiceShortcutScope.launch { voiceShortcutStore.delete(shortcut.phrase) } },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = stringResource(R.string.voice_shortcuts_delete),
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = AppSpacing.medium))
+                }
+
+                Column(modifier = Modifier.padding(AppSpacing.medium)) {
+                    OutlinedTextField(
+                        value = customShortcutPhrase,
+                        onValueChange = { customShortcutPhrase = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(R.string.voice_shortcuts_phrase)) },
+                        singleLine = true,
+                    )
+
+                    Spacer(modifier = Modifier.height(AppSpacing.small))
+
+                    ExposedDropdownMenuBox(
+                        expanded = isVoiceActionMenuExpanded,
+                        onExpandedChange = { isVoiceActionMenuExpanded = it },
+                    ) {
+                        OutlinedTextField(
+                            value = voiceActionLabel(customShortcutAction),
+                            onValueChange = {},
+                            readOnly = true,
+                            modifier = Modifier
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                .fillMaxWidth(),
+                            label = { Text(stringResource(R.string.voice_shortcuts_action)) },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(isVoiceActionMenuExpanded) },
+                            singleLine = true,
+                        )
+                        ExposedDropdownMenu(
+                            expanded = isVoiceActionMenuExpanded,
+                            onDismissRequest = { isVoiceActionMenuExpanded = false },
+                        ) {
+                            VoiceActionId.entries.forEach { action ->
+                                DropdownMenuItem(
+                                    text = { Text(voiceActionLabel(action)) },
+                                    onClick = {
+                                        customShortcutAction = action
+                                        isVoiceActionMenuExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(AppSpacing.small))
+
+                    Button(
+                        onClick = {
+                            voiceShortcutScope.launch {
+                                voiceShortcutStore.save(customShortcutPhrase, customShortcutAction)
+                                customShortcutPhrase = ""
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = normalizeVoicePhrase(customShortcutPhrase).isNotBlank(),
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null)
+                        Spacer(modifier = Modifier.width(AppSpacing.small))
+                        Text(stringResource(R.string.voice_shortcuts_save))
+                    }
+                }
+            }
+
             // AI Settings Section
             SettingsSection(title = stringResource(R.string.settings_ai)) {
                 // App Language (界面语言)
@@ -620,6 +733,16 @@ fun SettingsScreen(
         )
     }
 }
+
+@Composable
+private fun voiceActionLabel(action: VoiceActionId): String = when (action) {
+    VoiceActionId.QUICK_VISION -> stringResource(R.string.voice_action_quick_vision)
+    VoiceActionId.LIVE_AI -> stringResource(R.string.voice_action_live_ai)
+    VoiceActionId.LEAN_EAT -> stringResource(R.string.voice_action_lean_eat)
+    VoiceActionId.WORD_LEARN -> stringResource(R.string.voice_action_word_learn)
+    VoiceActionId.LIVE_STREAM -> stringResource(R.string.voice_action_live_stream)
+}
+
 @Composable
 private fun SettingsSection(
     title: String,
