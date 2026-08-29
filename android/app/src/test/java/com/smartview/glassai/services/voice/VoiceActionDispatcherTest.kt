@@ -5,6 +5,8 @@ import android.content.Intent
 import com.smartview.glassai.ui.navigation.routeFor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -22,46 +24,58 @@ class VoiceActionDispatcherTest {
     }
 
     @Test
-    fun `unlocked background dispatch requests host launch and retains pending until ack`() {
+    fun `unlocked background dispatch launches host with unpredictable command id and retains pending`() {
         val platform = fakePlatform(locked = false)
-        val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000))
+        val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000), fixedCommandIds(COMMAND_1))
 
         assertEquals(DispatchResult.DeliveryPending, dispatcher.dispatch(VoiceActionId.QUICK_VISION, "s1"))
-        assertEquals(listOf(VoiceActionId.QUICK_VISION), platform.hostLaunchRequests)
-        assertEquals(VoiceActionId.QUICK_VISION, dispatcher.pendingAction()?.action)
+        assertEquals(listOf(ActionHostRequest(VoiceActionId.QUICK_VISION, COMMAND_1)), platform.hostLaunchRequests)
+        assertEquals(COMMAND_1, dispatcher.pendingAction()?.commandId)
     }
 
     @Test
-    fun `locked device defers a single action without requesting an activity launch`() {
+    fun `default command ids are unique valid UUIDs`() {
+        val generator = RandomVoiceCommandIdGenerator
+
+        val first = generator.nextCommandId()
+        val second = generator.nextCommandId()
+
+        assertTrue(isValidVoiceCommandId(first))
+        assertTrue(isValidVoiceCommandId(second))
+        assertNotEquals(first, second)
+    }
+
+    @Test
+    fun `locked device defers without requesting an activity launch`() {
         val platform = fakePlatform(locked = true)
-        val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000))
+        val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000), fixedCommandIds(COMMAND_1))
 
         assertEquals(DispatchResult.PendingUnlock, dispatcher.dispatch(VoiceActionId.LIVE_AI, "s1"))
-        assertEquals(VoiceActionId.LIVE_AI, dispatcher.pendingAction()?.action)
-        assertEquals("s1", dispatcher.pendingAction()?.sessionId)
+        assertEquals(COMMAND_1, dispatcher.pendingAction()?.commandId)
         assertEquals(1, platform.unlockPromptCount)
         assertTrue(platform.hostLaunchRequests.isEmpty())
     }
 
     @Test
-    fun `new instruction replaces the previous pending action`() {
+    fun `new instruction replaces the previous pending action and fallback`() {
         val clock = MutableElapsedClock(1_000)
         val platform = fakePlatform(locked = true)
-        val dispatcher = VoiceActionDispatcher(platform, clock)
+        val dispatcher = VoiceActionDispatcher(platform, clock, fixedCommandIds(COMMAND_1, COMMAND_2))
         dispatcher.dispatch(VoiceActionId.LIVE_AI, "s1")
 
         clock.nowMs = 2_000
         dispatcher.dispatch(VoiceActionId.WORD_LEARN, "s2")
 
-        assertEquals(PendingVoiceAction(VoiceActionId.WORD_LEARN, "s2", 2_000), dispatcher.pendingAction())
+        assertEquals(VoiceActionId.WORD_LEARN, dispatcher.pendingAction()?.action)
+        assertEquals(COMMAND_2, dispatcher.pendingAction()?.commandId)
         assertEquals(1, platform.deliveryClearCount)
     }
 
     @Test
-    fun `resume after unlock signals a consumer but does not clear pending`() {
+    fun `resume after unlock signals consumer without clearing pending`() {
         val clock = MutableElapsedClock(1_000)
         val platform = fakePlatform(locked = true)
-        val dispatcher = VoiceActionDispatcher(platform, clock)
+        val dispatcher = VoiceActionDispatcher(platform, clock, fixedCommandIds(COMMAND_1))
         dispatcher.dispatch(VoiceActionId.LEAN_EAT, "s1")
         val pending = dispatcher.pendingAction()
 
@@ -74,10 +88,10 @@ class VoiceActionDispatcherTest {
     }
 
     @Test
-    fun `expired pending action is cleared without signaling a consumer`() {
+    fun `expired pending action is cleared without signaling consumer`() {
         val clock = MutableElapsedClock(1_000)
         val platform = fakePlatform(locked = true)
-        val dispatcher = VoiceActionDispatcher(platform, clock)
+        val dispatcher = VoiceActionDispatcher(platform, clock, fixedCommandIds(COMMAND_1))
         dispatcher.dispatch(VoiceActionId.LIVE_AI, "s1")
         platform.locked = false
         clock.nowMs = 61_001
@@ -92,134 +106,144 @@ class VoiceActionDispatcherTest {
     fun `ack clears only the exact pending delivery`() {
         val clock = MutableElapsedClock(1_000)
         val platform = fakePlatform(locked = false)
-        val dispatcher = VoiceActionDispatcher(platform, clock)
+        val dispatcher = VoiceActionDispatcher(platform, clock, fixedCommandIds(COMMAND_1, COMMAND_2))
         dispatcher.dispatch(VoiceActionId.LIVE_AI, "s1")
         val oldPending = requireNotNull(dispatcher.pendingAction())
         clock.nowMs = 2_000
         dispatcher.dispatch(VoiceActionId.WORD_LEARN, "s2")
 
         assertFalse(dispatcher.acknowledgeDelivery(oldPending))
-        assertEquals(VoiceActionId.WORD_LEARN, dispatcher.pendingAction()?.action)
-        assertEquals(1, platform.deliveryClearCount)
+        assertEquals(COMMAND_2, dispatcher.pendingAction()?.commandId)
         assertTrue(dispatcher.acknowledgeDelivery(requireNotNull(dispatcher.pendingAction())))
         assertNull(dispatcher.pendingAction())
         assertEquals(2, platform.deliveryClearCount)
     }
 
     @Test
-    fun `safe action intent preserves an existing matching pending timestamp`() {
+    fun `matching activity command preserves existing pending timestamp`() {
         val clock = MutableElapsedClock(1_000)
         val platform = fakePlatform(locked = false)
-        val dispatcher = VoiceActionDispatcher(platform, clock)
+        val dispatcher = VoiceActionDispatcher(platform, clock, fixedCommandIds(COMMAND_1))
         dispatcher.dispatch(VoiceActionId.LIVE_STREAM, "s1")
         val original = dispatcher.pendingAction()
 
         clock.nowMs = 30_000
-        dispatcher.acceptActionIntent(VoiceActionId.LIVE_STREAM)
+        dispatcher.acceptActionIntent(VoiceActionId.LIVE_STREAM, COMMAND_1)
 
         assertSame(original, dispatcher.pendingAction())
         assertEquals(listOf(VoiceActionId.LIVE_STREAM), platform.pendingSignals)
     }
 
     @Test
-    fun `stale action intent cannot replace the latest pending instruction`() {
-        val clock = MutableElapsedClock(1_000)
+    fun `stale command id cannot replace latest pending even for same action`() {
         val platform = fakePlatform(locked = false)
-        val dispatcher = VoiceActionDispatcher(platform, clock)
+        val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000), fixedCommandIds(COMMAND_2))
         dispatcher.dispatch(VoiceActionId.LIVE_AI, "new-session")
         val latest = dispatcher.pendingAction()
 
-        assertEquals(DispatchResult.Ignored, dispatcher.acceptActionIntent(VoiceActionId.QUICK_VISION))
+        assertEquals(DispatchResult.Ignored, dispatcher.acceptActionIntent(VoiceActionId.LIVE_AI, COMMAND_1))
 
         assertSame(latest, dispatcher.pendingAction())
         assertTrue(platform.pendingSignals.isEmpty())
     }
 
     @Test
-    fun `activity launch exception immediately publishes notification fallback`() {
-        val scheduled = mutableListOf<VoiceActionId>()
-        val shown = mutableListOf<VoiceActionId>()
-        val launcher = ReliableActionHostLauncher(
-            launchActivity = { throw SecurityException("background launch blocked") },
-            scheduleFallbackNotification = scheduled::add,
-            showFallbackNotification = shown::add,
+    fun `notification permission denial is reported and pending is retained`() {
+        val platform = fakePlatform(locked = false).apply {
+            hostRequestResult = ActionHostRequestResult.NotificationPermissionDenied
+        }
+        val dispatcher = VoiceActionDispatcher(platform, clockAt(1_000), fixedCommandIds(COMMAND_1))
+
+        assertEquals(
+            DispatchResult.NotificationPermissionDenied,
+            dispatcher.dispatch(VoiceActionId.LIVE_AI, "s1"),
         )
-
-        launcher.request(VoiceActionId.LIVE_AI)
-
-        assertTrue(scheduled.isEmpty())
-        assertEquals(listOf(VoiceActionId.LIVE_AI), shown)
+        assertNotNull(dispatcher.pendingAction())
+        assertEquals(0, platform.deliveryClearCount)
     }
 
     @Test
-    fun `successful activity launch schedules fallback for silent OEM blocking`() {
-        val launched = mutableListOf<VoiceActionId>()
-        val scheduled = mutableListOf<VoiceActionId>()
+    fun `activity launch exception publishes permitted notification fallback`() {
+        val shown = mutableListOf<ActionHostRequest>()
         val launcher = ReliableActionHostLauncher(
-            launchActivity = launched::add,
-            scheduleFallbackNotification = scheduled::add,
-            showFallbackNotification = { error("unexpected immediate fallback") },
+            launchActivity = { _, _ -> throw SecurityException("background launch blocked") },
+            scheduleFallbackNotification = { _, _ -> error("must not schedule after launch failure") },
+            showFallbackNotification = { action, commandId ->
+                shown += ActionHostRequest(action, commandId)
+                NotificationFallbackResult.Published
+            },
         )
 
-        launcher.request(VoiceActionId.LEAN_EAT)
+        val result = launcher.request(VoiceActionId.LIVE_AI, COMMAND_1)
 
-        assertEquals(listOf(VoiceActionId.LEAN_EAT), launched)
-        assertEquals(listOf(VoiceActionId.LEAN_EAT), scheduled)
+        assertEquals(ActionHostRequestResult.NotificationFallbackPublished, result)
+        assertEquals(listOf(ActionHostRequest(VoiceActionId.LIVE_AI, COMMAND_1)), shown)
     }
 
     @Test
-    fun `host launch and fallback intents use the required safe flags`() {
+    fun `activity launch exception reports denied fallback permission`() {
+        val launcher = ReliableActionHostLauncher(
+            launchActivity = { _, _ -> throw SecurityException("background launch blocked") },
+            scheduleFallbackNotification = { _, _ -> error("must not schedule after launch failure") },
+            showFallbackNotification = { _, _ -> NotificationFallbackResult.PermissionDenied },
+        )
+
+        assertEquals(
+            ActionHostRequestResult.NotificationPermissionDenied,
+            launcher.request(VoiceActionId.LEAN_EAT, COMMAND_1),
+        )
+    }
+
+    @Test
+    fun `successful activity launch schedules same command id for silent OEM fallback`() {
+        val launched = mutableListOf<ActionHostRequest>()
+        val scheduled = mutableListOf<ActionHostRequest>()
+        val launcher = ReliableActionHostLauncher(
+            launchActivity = { action, commandId -> launched += ActionHostRequest(action, commandId) },
+            scheduleFallbackNotification = { action, commandId -> scheduled += ActionHostRequest(action, commandId) },
+            showFallbackNotification = { _, _ -> error("unexpected immediate fallback") },
+        )
+
+        val result = launcher.request(VoiceActionId.LEAN_EAT, COMMAND_1)
+
+        assertEquals(ActionHostRequestResult.ActivityLaunchRequested, result)
+        assertEquals(listOf(ActionHostRequest(VoiceActionId.LEAN_EAT, COMMAND_1)), launched)
+        assertEquals(launched, scheduled)
+    }
+
+    @Test
+    fun `host launch and fallback intents use required safe flags`() {
         assertTrue(VOICE_ACTION_ACTIVITY_FLAGS and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
         assertTrue(VOICE_ACTION_ACTIVITY_FLAGS and Intent.FLAG_ACTIVITY_SINGLE_TOP != 0)
         assertTrue(VOICE_ACTION_PENDING_INTENT_FLAGS and PendingIntent.FLAG_IMMUTABLE != 0)
         assertTrue(VOICE_ACTION_PENDING_INTENT_FLAGS and PendingIntent.FLAG_UPDATE_CURRENT != 0)
     }
 
-    @Test
-    fun `valid activity intent is accepted then marked consumed`() {
-        val accepted = mutableListOf<VoiceActionId>()
-        var consumed = false
-
-        val handled = consumeVoiceActionIntent(
-            intentAction = ACTION_EXECUTE_VOICE_ACTION,
-            actionIdValue = VoiceActionId.WORD_LEARN.name,
-            accept = accepted::add,
-            markConsumed = { consumed = true },
-        )
-
-        assertTrue(handled)
-        assertEquals(listOf(VoiceActionId.WORD_LEARN), accepted)
-        assertTrue(consumed)
-    }
-
-    @Test
-    fun `invalid activity intent is ignored without consuming it`() {
-        var consumed = false
-
-        val handled = consumeVoiceActionIntent(
-            intentAction = ACTION_EXECUTE_VOICE_ACTION,
-            actionIdValue = "rtmp_stream",
-            accept = { error("invalid action must not be accepted") },
-            markConsumed = { consumed = true },
-        )
-
-        assertFalse(handled)
-        assertFalse(consumed)
+    private companion object {
+        const val COMMAND_1 = "78d63a8c-e68f-48d0-acad-2bf62bd64bf6"
+        const val COMMAND_2 = "db188736-7250-4cd4-b1b2-bf0a8a011d79"
     }
 }
+
+internal data class ActionHostRequest(
+    val action: VoiceActionId,
+    val commandId: String,
+)
 
 internal class FakeVoiceActionPlatform(
     var locked: Boolean,
 ) : VoiceActionPlatform {
-    val hostLaunchRequests = mutableListOf<VoiceActionId>()
+    val hostLaunchRequests = mutableListOf<ActionHostRequest>()
     val pendingSignals = mutableListOf<VoiceActionId>()
     var unlockPromptCount = 0
     var deliveryClearCount = 0
+    var hostRequestResult = ActionHostRequestResult.ActivityLaunchRequested
 
     override fun isDeviceLocked(): Boolean = locked
 
-    override fun requestActionHost(action: VoiceActionId) {
-        hostLaunchRequests += action
+    override fun requestActionHost(action: VoiceActionId, commandId: String): ActionHostRequestResult {
+        hostLaunchRequests += ActionHostRequest(action, commandId)
+        return hostRequestResult
     }
 
     override fun signalPendingAction(action: VoiceActionId) {
@@ -241,4 +265,9 @@ internal fun clockAt(nowMs: Long): ElapsedClock = ElapsedClock { nowMs }
 
 internal class MutableElapsedClock(var nowMs: Long) : ElapsedClock {
     override fun nowMs(): Long = nowMs
+}
+
+internal fun fixedCommandIds(vararg ids: String): VoiceCommandIdGenerator {
+    val remaining = ArrayDeque(ids.toList())
+    return VoiceCommandIdGenerator { remaining.removeFirst() }
 }

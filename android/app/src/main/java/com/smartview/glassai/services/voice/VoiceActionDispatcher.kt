@@ -1,22 +1,29 @@
 package com.smartview.glassai.services.voice
 
+import android.Manifest
 import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.smartview.glassai.MainActivity
 import com.smartview.glassai.R
+import java.util.UUID
 
 internal const val ACTION_EXECUTE_VOICE_ACTION =
     "com.smartview.glassai.action.EXECUTE_VOICE_ACTION"
 internal const val EXTRA_VOICE_ACTION_ID = "com.smartview.glassai.extra.VOICE_ACTION_ID"
+internal const val EXTRA_VOICE_COMMAND_ID = "com.smartview.glassai.extra.VOICE_COMMAND_ID"
 internal val VOICE_ACTION_ACTIVITY_FLAGS =
     Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
 internal val VOICE_ACTION_PENDING_INTENT_FLAGS =
@@ -25,26 +32,13 @@ internal val VOICE_ACTION_PENDING_INTENT_FLAGS =
 internal fun parseVoiceActionId(value: String?): VoiceActionId? =
     runCatching { VoiceActionId.valueOf(value.orEmpty()) }.getOrNull()
 
-internal fun consumeVoiceActionIntent(
-    intentAction: String?,
-    actionIdValue: String?,
-    accept: (VoiceActionId) -> Unit,
-    markConsumed: () -> Unit,
-): Boolean {
-    if (intentAction != ACTION_EXECUTE_VOICE_ACTION) return false
-    val action = parseVoiceActionId(actionIdValue) ?: return false
-    accept(action)
-    markConsumed()
-    return true
-}
-
 internal fun interface ElapsedClock {
     fun nowMs(): Long
 }
 
 internal interface VoiceActionPlatform {
     fun isDeviceLocked(): Boolean
-    fun requestActionHost(action: VoiceActionId)
+    fun requestActionHost(action: VoiceActionId, commandId: String): ActionHostRequestResult
     fun signalPendingAction(action: VoiceActionId)
     fun requestUnlock()
     fun clearPendingDelivery()
@@ -54,6 +48,7 @@ internal data class PendingVoiceAction(
     val action: VoiceActionId,
     val sessionId: String,
     val createdElapsedMs: Long,
+    val commandId: String,
 )
 
 internal enum class DispatchResult {
@@ -62,37 +57,71 @@ internal enum class DispatchResult {
     Expired,
     NoPending,
     Ignored,
+    NotificationPermissionDenied,
+}
+
+internal fun interface VoiceCommandIdGenerator {
+    fun nextCommandId(): String
+}
+
+internal object RandomVoiceCommandIdGenerator : VoiceCommandIdGenerator {
+    override fun nextCommandId(): String = UUID.randomUUID().toString()
+}
+
+internal enum class NotificationFallbackResult {
+    Published,
+    PermissionDenied,
+    Failed,
+}
+
+internal enum class ActionHostRequestResult {
+    ActivityLaunchRequested,
+    NotificationFallbackPublished,
+    NotificationPermissionDenied,
+    NotificationFallbackFailed,
 }
 
 internal class VoiceActionDispatcher(
     private val platform: VoiceActionPlatform,
     private val clock: ElapsedClock,
+    private val commandIdGenerator: VoiceCommandIdGenerator = RandomVoiceCommandIdGenerator,
 ) {
     private var pending: PendingVoiceAction? = null
 
     @Synchronized
     fun dispatch(action: VoiceActionId, sessionId: String): DispatchResult {
         if (pending != null) platform.clearPendingDelivery()
-        pending = PendingVoiceAction(action, sessionId, clock.nowMs())
+        val commandId = commandIdGenerator.nextCommandId()
+        pending = PendingVoiceAction(action, sessionId, clock.nowMs(), commandId)
         if (platform.isDeviceLocked()) {
             platform.requestUnlock()
             return DispatchResult.PendingUnlock
         }
 
-        platform.requestActionHost(action)
-        return DispatchResult.DeliveryPending
+        return when (platform.requestActionHost(action, commandId)) {
+            ActionHostRequestResult.NotificationPermissionDenied ->
+                DispatchResult.NotificationPermissionDenied
+            else -> DispatchResult.DeliveryPending
+        }
     }
 
     @Synchronized
-    fun acceptActionIntent(action: VoiceActionId): DispatchResult {
+    fun acceptActionIntent(action: VoiceActionId, commandId: String): DispatchResult {
         val current = pending
         if (current != null && isExpired(current)) {
             clearPending()
             return DispatchResult.Expired
         }
-        if (current != null && current.action != action) return DispatchResult.Ignored
+        if (current != null && (current.action != action || current.commandId != commandId)) {
+            return DispatchResult.Ignored
+        }
         if (current == null) {
-            pending = PendingVoiceAction(action, sessionId = "", createdElapsedMs = clock.nowMs())
+            pending = PendingVoiceAction(
+                action = action,
+                sessionId = "",
+                createdElapsedMs = clock.nowMs(),
+                commandId = commandId,
+            )
         }
         if (platform.isDeviceLocked()) {
             platform.requestUnlock()
@@ -161,16 +190,22 @@ internal class VoiceActionDispatcher(
 }
 
 internal class ReliableActionHostLauncher(
-    private val launchActivity: (VoiceActionId) -> Unit,
-    private val scheduleFallbackNotification: (VoiceActionId) -> Unit,
-    private val showFallbackNotification: (VoiceActionId) -> Unit,
+    private val launchActivity: (VoiceActionId, String) -> Unit,
+    private val scheduleFallbackNotification: (VoiceActionId, String) -> Unit,
+    private val showFallbackNotification: (VoiceActionId, String) -> NotificationFallbackResult,
 ) {
-    fun request(action: VoiceActionId) {
-        try {
-            launchActivity(action)
-            scheduleFallbackNotification(action)
-        } catch (_: RuntimeException) {
-            showFallbackNotification(action)
+    fun request(action: VoiceActionId, commandId: String): ActionHostRequestResult = try {
+        launchActivity(action, commandId)
+        scheduleFallbackNotification(action, commandId)
+        ActionHostRequestResult.ActivityLaunchRequested
+    } catch (_: RuntimeException) {
+        when (showFallbackNotification(action, commandId)) {
+            NotificationFallbackResult.Published ->
+                ActionHostRequestResult.NotificationFallbackPublished
+            NotificationFallbackResult.PermissionDenied ->
+                ActionHostRequestResult.NotificationPermissionDenied
+            NotificationFallbackResult.Failed ->
+                ActionHostRequestResult.NotificationFallbackFailed
         }
     }
 }
@@ -191,9 +226,8 @@ private class AndroidVoiceActionPlatform(
     override fun isDeviceLocked(): Boolean =
         context.getSystemService(KeyguardManager::class.java).isDeviceLocked
 
-    override fun requestActionHost(action: VoiceActionId) {
-        hostLauncher.request(action)
-    }
+    override fun requestActionHost(action: VoiceActionId, commandId: String): ActionHostRequestResult =
+        hostLauncher.request(action, commandId)
 
     override fun signalPendingAction(action: VoiceActionId) {
         context.sendBroadcast(
@@ -216,18 +250,18 @@ private class AndroidVoiceActionPlatform(
         notificationManager.cancel(VOICE_ACTION_NOTIFICATION_ID)
     }
 
-    private fun launchActionActivity(action: VoiceActionId) {
-        context.startActivity(actionActivityIntent(action))
+    private fun launchActionActivity(action: VoiceActionId, commandId: String) {
+        context.startActivity(actionActivityIntent(action, commandId))
     }
 
     @Synchronized
-    private fun scheduleFallbackNotification(action: VoiceActionId) {
+    private fun scheduleFallbackNotification(action: VoiceActionId, commandId: String) {
         fallbackRunnable?.let(mainHandler::removeCallbacks)
         val runnable = object : Runnable {
             override fun run() = synchronized(this@AndroidVoiceActionPlatform) {
                 if (fallbackRunnable !== this) return@synchronized
                 fallbackRunnable = null
-                showFallbackNotification(action)
+                showFallbackNotification(action, commandId)
             }
         }
         fallbackRunnable = runnable
@@ -235,12 +269,19 @@ private class AndroidVoiceActionPlatform(
     }
 
     @Synchronized
-    private fun showFallbackNotification(action: VoiceActionId) {
+    private fun showFallbackNotification(
+        action: VoiceActionId,
+        commandId: String,
+    ): NotificationFallbackResult {
+        if (!canPostNotifications()) {
+            Log.w(TAG, "Voice action fallback notification unavailable: permission denied; pending retained")
+            return NotificationFallbackResult.PermissionDenied
+        }
         createNotificationChannel()
         val contentIntent = PendingIntent.getActivity(
             context,
             VOICE_ACTION_NOTIFICATION_REQUEST_CODE,
-            actionActivityIntent(action),
+            actionActivityIntent(action, commandId),
             VOICE_ACTION_PENDING_INTENT_FLAGS,
         )
         val notification = NotificationCompat.Builder(context, VOICE_ACTION_NOTIFICATION_CHANNEL_ID)
@@ -253,14 +294,26 @@ private class AndroidVoiceActionPlatform(
             .setOnlyAlertOnce(true)
             .setTimeoutAfter(VoiceActionDispatcher.PENDING_ACTION_TTL_MS)
             .build()
-        runCatching { notificationManager.notify(VOICE_ACTION_NOTIFICATION_ID, notification) }
+        return try {
+            notificationManager.notify(VOICE_ACTION_NOTIFICATION_ID, notification)
+            NotificationFallbackResult.Published
+        } catch (error: RuntimeException) {
+            Log.e(TAG, "Unable to publish voice action fallback notification; pending retained", error)
+            NotificationFallbackResult.Failed
+        }
     }
 
-    private fun actionActivityIntent(action: VoiceActionId): Intent =
+    private fun actionActivityIntent(action: VoiceActionId, commandId: String): Intent =
         Intent(context, MainActivity::class.java)
             .setAction(ACTION_EXECUTE_VOICE_ACTION)
             .addFlags(VOICE_ACTION_ACTIVITY_FLAGS)
             .putExtra(EXTRA_VOICE_ACTION_ID, action.name)
+            .putExtra(EXTRA_VOICE_COMMAND_ID, commandId)
+
+    private fun canPostNotifications(): Boolean =
+        (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED) && notificationManager.areNotificationsEnabled()
 
     private fun createNotificationChannel() {
         notificationManager.createNotificationChannel(
@@ -273,6 +326,7 @@ private class AndroidVoiceActionPlatform(
     }
 
     private companion object {
+        const val TAG = "VoiceActionDispatcher"
         const val VOICE_ACTION_NOTIFICATION_CHANNEL_ID = "voice_action_ready"
         const val VOICE_ACTION_NOTIFICATION_ID = 0x5641
         const val VOICE_ACTION_NOTIFICATION_REQUEST_CODE = 0x5641

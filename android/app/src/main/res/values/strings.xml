@@ -27,6 +27,7 @@
     <string name="voice_action_ready_channel">Voice shortcuts</string>
     <string name="voice_action_ready_title">Voice shortcut ready</string>
     <string name="voice_action_ready_message">Tap to open the requested feature</string>
+    <string name="voice_action_notification_permission_denied">Notifications are off. Voice shortcuts will stay pending until you return to the app.</string>
     <string name="word_learn_title">WordLearn</string>
     <string name="word_learn_coming_soon">Word learning is coming soon</string>
 

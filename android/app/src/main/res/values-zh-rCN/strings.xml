@@ -27,6 +27,7 @@
     <string name="voice_action_ready_channel">语音快捷功能</string>
     <string name="voice_action_ready_title">语音快捷功能已就绪</string>
     <string name="voice_action_ready_message">点按以打开请求的功能</string>
+    <string name="voice_action_notification_permission_denied">通知权限已关闭，语音快捷功能会保留到您返回应用时再打开。</string>
     <string name="word_learn_title">单词学习</string>
     <string name="word_learn_coming_soon">单词学习功能即将推出</string>
 
