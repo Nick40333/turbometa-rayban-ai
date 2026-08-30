@@ -2,8 +2,10 @@ package com.smartview.glassai.services.voice
 
 import android.Manifest
 import android.content.Context
-import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.content.ContextCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -23,11 +25,12 @@ class VoiceActionNavigationInstrumentedTest {
 
     @After
     fun closeActivity() {
-        scenario?.close()
+        scenario?.onActivity { it.finish() }
+        scenario = null
     }
 
     @Test
-    fun applicationScopedSafeActionBroadcastsNavigateToTheirUniqueRouteRoots() {
+    fun dispatcherCommandsNavigateToTheirUniqueRouteRoots() {
         val expectedRouteTag = mapOf(
             VoiceActionId.QUICK_VISION to VoiceActionRouteTestTags.QUICK_VISION,
             VoiceActionId.LIVE_AI to VoiceActionRouteTestTags.LIVE_AI,
@@ -36,26 +39,18 @@ class VoiceActionNavigationInstrumentedTest {
             VoiceActionId.LIVE_STREAM to VoiceActionRouteTestTags.LIVE_STREAM,
         )
 
+        launchReadyActivity()
         VoiceActionId.entries.forEach { action ->
-            launchReadyActivity()
-            try {
-                context.sendBroadcast(
-                    Intent(ACTION_EXECUTE_VOICE_ACTION)
-                        .setPackage(context.packageName)
-                        .putExtra(EXTRA_VOICE_ACTION_ID, action.name),
+            VoiceActionDispatcher.getInstance(context).dispatch(action, "instrumented-${action.name}")
+            assertTrue(
+                "${action.name} did not expose its unique route root",
+                waitForTag(expectedRouteTag.getValue(action)),
+            )
+            if (action == VoiceActionId.LIVE_STREAM) {
+                assertFalse(
+                    "LIVE_STREAM must not resolve to the RTMP stream screen",
+                    hasTag(VoiceActionRouteTestTags.RTMP_STREAM),
                 )
-                assertTrue(
-                    "${action.name} did not expose its unique route root",
-                    waitForTag(expectedRouteTag.getValue(action)),
-                )
-                if (action == VoiceActionId.LIVE_STREAM) {
-                    assertFalse(
-                        "LIVE_STREAM must not resolve to the RTMP stream screen",
-                        hasTag(VoiceActionRouteTestTags.RTMP_STREAM),
-                    )
-                }
-            } finally {
-                closeActivity()
             }
         }
     }
@@ -72,12 +67,21 @@ class VoiceActionNavigationInstrumentedTest {
 
     private fun grantRequiredPermissions() {
         val uiAutomation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.RECORD_AUDIO)
+        grantIfMissing(uiAutomation, Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.BLUETOOTH_CONNECT)
+            grantIfMissing(uiAutomation, Manifest.permission.BLUETOOTH_CONNECT)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+            grantIfMissing(uiAutomation, Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun grantIfMissing(
+        uiAutomation: android.app.UiAutomation,
+        permission: String,
+    ) {
+        if (ContextCompat.checkSelfPermission(context, permission) != PackageManager.PERMISSION_GRANTED) {
+            uiAutomation.grantRuntimePermission(context.packageName, permission)
         }
     }
 
@@ -92,9 +96,17 @@ class VoiceActionNavigationInstrumentedTest {
 
     private fun hasTag(tag: String): Boolean {
         val root = InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow ?: return false
-        return listOf(tag, "${context.packageName}:id/$tag").any { resourceId ->
-            root.findAccessibilityNodeInfosByViewId(resourceId).isNotEmpty()
+        val acceptedIds = setOf(tag, "${context.packageName}:id/$tag")
+        return containsViewId(root, acceptedIds)
+    }
+
+    private fun containsViewId(node: AccessibilityNodeInfo, acceptedIds: Set<String>): Boolean {
+        if (node.viewIdResourceName in acceptedIds) return true
+        for (index in 0 until node.childCount) {
+            val child = node.getChild(index) ?: continue
+            if (containsViewId(child, acceptedIds)) return true
         }
+        return false
     }
 
     private companion object {

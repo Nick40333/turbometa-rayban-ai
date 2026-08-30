@@ -51,8 +51,8 @@ class OmniRealtimeViewModel(application: Application) : AndroidViewModel(applica
         ownership = ApplicationVoiceAudioOwnershipController.instance,
         startRecorder = { provider ->
             when (provider) {
-                LiveAiMicrophoneProvider.OMNI -> omniService?.startRecording()
-                LiveAiMicrophoneProvider.GEMINI -> geminiService?.startRecording()
+                LiveAiMicrophoneProvider.OMNI -> omniService?.startRecording() ?: false
+                LiveAiMicrophoneProvider.GEMINI -> geminiService?.startRecording() ?: false
             }
         },
         stopRecorder = { provider ->
@@ -351,6 +351,10 @@ class OmniRealtimeViewModel(application: Application) : AndroidViewModel(applica
         viewModelScope.launch {
             if (liveAiMicrophoneRoute.start(microphoneProvider)) {
                 _viewState.value = ViewState.Recording
+            } else {
+                val message = "Unable to start microphone"
+                _errorMessage.value = message
+                _viewState.value = ViewState.Error(message)
             }
         }
     }
@@ -369,14 +373,23 @@ class OmniRealtimeViewModel(application: Application) : AndroidViewModel(applica
      */
     fun switchAudioSource(source: BluetoothAudioManager.AudioSource) {
         Log.d(TAG, "切换音频源到: $source")
-
-        // 切换蓝牙音频管理器的音频源
-        bluetoothAudioManager.switchAudioSource(source)
-
-        // 通知当前活动的Service切换音频源
-        when (_currentProvider.value) {
-            LiveAIProvider.ALIBABA -> omniService?.switchAudioSource(source)
-            LiveAIProvider.GOOGLE -> geminiService?.switchAudioSource(source)
+        val microphoneProvider = when (_currentProvider.value) {
+            LiveAIProvider.ALIBABA -> LiveAiMicrophoneProvider.OMNI
+            LiveAIProvider.GOOGLE -> LiveAiMicrophoneProvider.GEMINI
+        }
+        viewModelScope.launch {
+            bluetoothAudioManager.switchAudioSource(source)
+            val switched = liveAiMicrophoneRoute.restartActive(microphoneProvider) {
+                when (microphoneProvider) {
+                    LiveAiMicrophoneProvider.OMNI -> omniService?.switchAudioSource(source) ?: false
+                    LiveAiMicrophoneProvider.GEMINI -> geminiService?.switchAudioSource(source) ?: false
+                }
+            }
+            if (!switched) {
+                val message = "Unable to switch microphone"
+                _errorMessage.value = message
+                _viewState.value = ViewState.Error(message)
+            }
         }
     }
 

@@ -78,7 +78,7 @@ internal enum class LiveAiMicrophoneProvider {
 /** Serializes the two Live AI entry points and preserves stop-recorder-before-resume ordering. */
 internal class LiveAiMicrophoneRoute(
     private val ownership: VoiceAudioOwnershipController,
-    private val startRecorder: (LiveAiMicrophoneProvider) -> Unit,
+    private val startRecorder: (LiveAiMicrophoneProvider) -> Boolean,
     private val stopRecorder: (LiveAiMicrophoneProvider) -> Unit,
 ) {
     private val transitionMutex = Mutex()
@@ -86,10 +86,14 @@ internal class LiveAiMicrophoneRoute(
     private var activeProvider: LiveAiMicrophoneProvider? = null
 
     suspend fun start(provider: LiveAiMicrophoneProvider): Boolean = transitionMutex.withLock {
+        if (activeProvider == provider) return@withLock true
         if (activeProvider != null) return@withLock false
         if (!ownership.acquireLiveAi(ownerToken)) return@withLock false
         try {
-            startRecorder(provider)
+            if (!startRecorder(provider)) {
+                ownership.releaseLiveAi(ownerToken)
+                return@withLock false
+            }
             activeProvider = provider
             true
         } catch (error: Throwable) {
@@ -107,5 +111,19 @@ internal class LiveAiMicrophoneRoute(
             ownership.releaseLiveAi(ownerToken)
         }
         true
+    }
+
+    suspend fun restartActive(
+        provider: LiveAiMicrophoneProvider,
+        restartRecorder: () -> Boolean,
+    ): Boolean = transitionMutex.withLock {
+        val current = activeProvider
+        if (current != null && current != provider) return@withLock false
+        if (restartRecorder()) return@withLock true
+        if (current == provider) {
+            activeProvider = null
+            ownership.releaseLiveAi(ownerToken)
+        }
+        false
     }
 }
