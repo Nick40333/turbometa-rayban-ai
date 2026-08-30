@@ -5,15 +5,18 @@ import com.google.gson.Gson
 import com.google.gson.JsonParseException
 import com.google.gson.annotations.SerializedName
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import java.io.IOException
+import kotlin.coroutines.resume
 
 data class PairingTarget(val gatewayHttpBase: HttpUrl, val code: String)
 
@@ -77,44 +80,53 @@ class AlayaPairingClient(
     private val httpClient: OkHttpClient,
     private val gson: Gson = Gson(),
 ) {
-    suspend fun bind(target: PairingTarget, deviceName: String): Result<AlayaCredentials> = withContext(Dispatchers.IO) {
-        val result = runCatching {
-            val endpoint = target.gatewayHttpBase.newBuilder().addPathSegments("pair/bind").build()
-            val body = gson.toJson(BindRequest(target.code, deviceName))
-                .toRequestBody(JSON_MEDIA_TYPE)
-            val request = Request.Builder().url(endpoint).post(body).build()
-            try {
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) throw PairingException(response.toPairingFailure())
-                    val payload = response.body?.string().orEmpty()
-                    val parsed = try {
-                        gson.fromJson(payload, BindResponse::class.java)
-                    } catch (_: JsonParseException) {
-                        null
+    suspend fun bind(target: PairingTarget, deviceName: String): Result<AlayaCredentials> {
+        val endpoint = target.gatewayHttpBase.newBuilder().addPathSegments("pair/bind").build()
+        val body = gson.toJson(BindRequest(target.code, deviceName))
+            .toRequestBody(JSON_MEDIA_TYPE)
+        val request = Request.Builder().url(endpoint).post(body).build()
+        return suspendCancellableCoroutine { continuation ->
+            val call = httpClient.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, error: IOException) {
+                    if (continuation.isActive) {
+                        continuation.resume(Result.failure(PairingException(PairingFailure.NETWORK)))
                     }
-                    if (parsed == null || parsed.deviceToken.isNullOrBlank() || parsed.instanceId.isNullOrBlank() ||
-                        parsed.deviceName.isNullOrBlank() || parsed.createdAt == null
-                    ) {
-                        throw PairingException(PairingFailure.MALFORMED_RESPONSE)
-                    }
-                    AlayaCredentials(
-                        deviceToken = parsed.deviceToken,
-                        instanceId = parsed.instanceId,
-                        deviceName = parsed.deviceName,
-                        createdAt = parsed.createdAt,
-                        gatewayHttpBase = target.gatewayHttpBase,
-                    )
                 }
-            } catch (error: PairingException) {
-                throw error
-            } catch (_: IOException) {
-                throw PairingException(PairingFailure.NETWORK)
-            }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        Result.success(response.use { parseCredentials(it, target) })
+                    } catch (error: Exception) {
+                        Result.failure(error)
+                    }
+                    if (continuation.isActive) continuation.resume(result)
+                }
+            })
         }
-        result.exceptionOrNull()?.let { error ->
-            if (error is CancellationException) throw error
+    }
+
+    private fun parseCredentials(response: Response, target: PairingTarget): AlayaCredentials {
+        if (!response.isSuccessful) throw PairingException(response.toPairingFailure())
+        val payload = response.body?.string().orEmpty()
+        val parsed = try {
+            gson.fromJson(payload, BindResponse::class.java)
+        } catch (_: JsonParseException) {
+            null
         }
-        result
+        if (parsed == null || parsed.deviceToken.isNullOrBlank() || parsed.instanceId.isNullOrBlank() ||
+            parsed.deviceName.isNullOrBlank() || parsed.createdAt == null
+        ) {
+            throw PairingException(PairingFailure.MALFORMED_RESPONSE)
+        }
+        return AlayaCredentials(
+            deviceToken = parsed.deviceToken,
+            instanceId = parsed.instanceId,
+            deviceName = parsed.deviceName,
+            createdAt = parsed.createdAt,
+            gatewayHttpBase = target.gatewayHttpBase,
+        )
     }
 
     private fun okhttp3.Response.toPairingFailure(): PairingFailure = when (code) {

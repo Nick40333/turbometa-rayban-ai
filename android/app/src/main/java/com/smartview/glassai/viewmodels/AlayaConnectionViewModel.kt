@@ -6,18 +6,18 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.smartview.glassai.alaya.AlayaConnectionController
 import com.smartview.glassai.alaya.AlayaConnectionUiState
+import com.smartview.glassai.alaya.AlayaOwnedHttpClient
 import com.smartview.glassai.alaya.AlayaPairingClient
 import com.smartview.glassai.alaya.EncryptedAlayaConnectionStore
 import com.smartview.glassai.alaya.asPairingBinder
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
 
 class AlayaConnectionViewModel(application: Application) : AndroidViewModel(application) {
-    private val httpClient = OkHttpClient()
+    private val httpClient = AlayaOwnedHttpClient()
     private val controller = AlayaConnectionController(
         store = EncryptedAlayaConnectionStore(application),
-        binder = AlayaPairingClient(httpClient).asPairingBinder(),
+        binder = AlayaPairingClient(httpClient.client).asPairingBinder(),
         deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android device",
     )
 
@@ -36,8 +36,7 @@ class AlayaConnectionViewModel(application: Application) : AndroidViewModel(appl
     }
 
     override fun onCleared() {
-        httpClient.dispatcher.executorService.shutdown()
-        httpClient.connectionPool.evictAll()
+        httpClient.clear()
         super.onCleared()
     }
 }

@@ -52,6 +52,10 @@ sealed class Screen(val route: String) {
     object AlayaConnection : Screen("alaya_connection")
 }
 
+internal fun navigateToAlayaConnection(navigate: (String) -> Unit) {
+    navigate(Screen.AlayaConnection.route)
+}
+
 sealed class BottomNavItem(
     val route: String,
     val icon: ImageVector,
@@ -267,7 +271,7 @@ fun TurboMetaNavigation(
                         navController.navigate(Screen.LiveAIMode.route)
                     },
                     onNavigateToAlayaConnection = {
-                        navController.navigate(Screen.AlayaConnection.route)
+                        navigateToAlayaConnection(navController::navigate)
                     }
                 )
             }

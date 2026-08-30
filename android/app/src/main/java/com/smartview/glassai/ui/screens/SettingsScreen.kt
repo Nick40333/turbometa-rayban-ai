@@ -68,6 +68,10 @@ import com.smartview.glassai.utils.StreamQuality
 import com.smartview.glassai.viewmodels.SettingsViewModel
 import kotlinx.coroutines.launch
 
+internal fun settingsAlayaConnectionOnClick(onAlayaConnectionClick: () -> Unit): () -> Unit = {
+    onAlayaConnectionClick()
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -566,7 +570,7 @@ fun SettingsScreen(
                     icon = Icons.Default.QrCodeScanner,
                     title = stringResource(R.string.alaya_connection),
                     subtitle = alayaConnectionSummary,
-                    onClick = onNavigateToAlayaConnection,
+                    onClick = settingsAlayaConnectionOnClick(onNavigateToAlayaConnection),
                 )
             }
 
