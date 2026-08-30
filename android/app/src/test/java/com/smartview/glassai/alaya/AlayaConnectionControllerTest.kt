@@ -191,6 +191,30 @@ class AlayaConnectionControllerTest {
         assertEquals(AlayaConnectionUiState.Connected("New Device"), controller.state.value)
     }
 
+    @Test fun `cancellation returned by binder restores state and permits a later submit`() = runBlocking {
+        val originalCredentials = credentials(deviceName = "Existing Device")
+        var attempts = 0
+        val controller = controller(
+            store = RecordingStore(credentials = originalCredentials),
+            binder = { _, _ ->
+                attempts += 1
+                if (attempts == 1) {
+                    Result.failure(CancellationException())
+                } else {
+                    Result.success(credentials(deviceName = "New Device"))
+                }
+            },
+        )
+
+        val cancellation = runCatching { controller.submit("first") }.exceptionOrNull()
+
+        assertTrue(cancellation is CancellationException)
+        assertEquals(AlayaConnectionUiState.Connected("Existing Device"), controller.state.value)
+        controller.submit("second")
+        assertEquals(2, attempts)
+        assertEquals(AlayaConnectionUiState.Connected("New Device"), controller.state.value)
+    }
+
     @Test fun `clear and refresh are ignored while binding`() = runBlocking {
         val originalCredentials = credentials(deviceName = "Existing Device")
         val bindingResult = CompletableDeferred<Result<AlayaCredentials>>()

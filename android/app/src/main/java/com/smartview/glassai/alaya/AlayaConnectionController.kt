@@ -48,6 +48,9 @@ class AlayaConnectionController(
 
             _state.value = AlayaConnectionUiState.Binding
             val result = bind(trimmedPayload)
+            result.exceptionOrNull()?.let { error ->
+                if (error is CancellationException) throw error
+            }
             val credentials = result.getOrElse { error ->
                 _state.value = AlayaConnectionUiState.Error(
                     reason = error.toConnectionError(),
