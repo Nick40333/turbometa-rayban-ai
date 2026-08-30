@@ -29,8 +29,8 @@ class AlayaPairingTest {
     }
 
     @Test fun `release policy rejects cleartext private lan`() {
-        assertFails { AlayaPairingParser.parse("http://192.168.1.20:3377/pair?code=abc") }
-        assertFails { AlayaPairingParser.parse("http://127.0.0.1:3377/pair?code=abc") }
+        assertTransportRejected("http://192.168.1.20:3377/pair?code=abc")
+        assertTransportRejected("http://127.0.0.1:3377/pair?code=abc")
     }
 
     @Test fun `explicit debug policy accepts cleartext private lan only`() {
@@ -57,8 +57,33 @@ class AlayaPairingTest {
     }
 
     @Test fun `rejects missing code and unsupported scheme`() {
-        assertFails { AlayaPairingParser.parse("https://gw.example.com/pair") }
-        assertFails { AlayaPairingParser.parse("ftp://gw.example.com/pair?code=x") }
+        assertMalformed("https://gw.example.com/pair")
+        assertMalformed("ftp://gw.example.com/pair?code=x")
+    }
+
+    @Test fun `malformed input has a typed rejection reason`() {
+        assertMalformed("not-a-pairing-url")
+    }
+
+    @Test fun `malformed parser rejection does not invoke a client request`() {
+        val exception = runCatching { AlayaPairingParser.parse("not-a-pairing-url") }.exceptionOrNull()
+
+        assertEquals(PairingInputFailure.MALFORMED, (exception as PairingInputException).reason)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun `public binder accepts no caller supplied transport policy`() {
+        val adapterMethods = Class.forName("com.smartview.glassai.alaya.AlayaPairingKt")
+            .methods
+            .filter { it.name == "asPairingBinder" }
+
+        assertEquals(1, adapterMethods.size)
+        assertEquals(listOf(AlayaPairingClient::class.java), adapterMethods.single().parameterTypes.toList())
+    }
+
+    @Test fun `transport policy derivation maps release to secure`() {
+        assertEquals(AlayaTransportPolicy.LOCAL_DEBUG, pairingTransportPolicyForBuild(true))
+        assertEquals(AlayaTransportPolicy.RELEASE_SECURE, pairingTransportPolicyForBuild(false))
     }
 
     @Test fun `bind posts exact contract and returns credentials`() = runBlocking {
@@ -93,5 +118,15 @@ class AlayaPairingTest {
 
     private fun assertFails(block: () -> Unit) {
         assertTrue(runCatching(block).isFailure)
+    }
+
+    private fun assertMalformed(raw: String) {
+        val exception = runCatching { AlayaPairingParser.parse(raw) }.exceptionOrNull()
+        assertEquals(PairingInputFailure.MALFORMED, (exception as PairingInputException).reason)
+    }
+
+    private fun assertTransportRejected(raw: String) {
+        val exception = runCatching { AlayaPairingParser.parse(raw) }.exceptionOrNull()
+        assertEquals(PairingInputFailure.TRANSPORT_POLICY, (exception as PairingInputException).reason)
     }
 }

@@ -39,4 +39,14 @@ class AlayaConnectionPreferencesTest {
         assertEquals(AlayaVisionMode.ALAYA_AGENT, store.mode())
         assertEquals(false, store.fallbackEnabled())
     }
+
+    @Test fun `failed synchronous storage commit is rejected`() {
+        val exception = runCatching { requireAlayaStorageCommit(false) }.exceptionOrNull()
+
+        assertTrue(exception is AlayaStorageException)
+    }
+
+    @Test fun `successful synchronous storage commit completes`() {
+        requireAlayaStorageCommit(true)
+    }
 }

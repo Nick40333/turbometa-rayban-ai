@@ -5,6 +5,12 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
+class AlayaStorageException : IllegalStateException("Alaya credential storage commit failed")
+
+internal fun requireAlayaStorageCommit(committed: Boolean) {
+    if (!committed) throw AlayaStorageException()
+}
+
 interface AlayaConnectionStore {
     fun credentials(): AlayaCredentials?
     fun save(credentials: AlayaCredentials)
@@ -73,7 +79,7 @@ class EncryptedAlayaConnectionStore(
     }
 
     override fun save(credentials: AlayaCredentials) {
-        preferences.edit()
+        requireAlayaStorageCommit(preferences.edit()
             .putString(KEY_DEVICE_TOKEN, credentials.deviceToken)
             .putString(KEY_INSTANCE_ID, credentials.instanceId)
             .putString(KEY_DEVICE_NAME, credentials.deviceName)
@@ -81,17 +87,17 @@ class EncryptedAlayaConnectionStore(
             .putString(KEY_GATEWAY_BASE, credentials.gatewayHttpBase.toString())
             // Pairing credentials must survive an immediate process stop. Using apply() here
             // can leave only the encrypted keysets on disk while losing the actual binding.
-            .commit()
+            .commit())
     }
 
     override fun clear() {
-        preferences.edit()
+        requireAlayaStorageCommit(preferences.edit()
             .remove(KEY_DEVICE_TOKEN)
             .remove(KEY_INSTANCE_ID)
             .remove(KEY_DEVICE_NAME)
             .remove(KEY_CREATED_AT)
             .remove(KEY_GATEWAY_BASE)
-            .commit()
+            .commit())
     }
 
     override fun mode(): AlayaVisionMode = preferences.getString(KEY_MODE, null)

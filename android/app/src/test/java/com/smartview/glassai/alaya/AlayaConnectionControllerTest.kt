@@ -1,6 +1,7 @@
 package com.smartview.glassai.alaya
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -8,6 +9,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AlayaConnectionControllerTest {
@@ -43,7 +45,7 @@ class AlayaConnectionControllerTest {
         var binderCalls = 0
         val controller = controller(RecordingStore(), binder = { _, _ ->
             binderCalls += 1
-            Result.failure(IllegalArgumentException("invalid pairing input"))
+            Result.failure(PairingInputException(PairingInputFailure.MALFORMED))
         })
 
         controller.submit("invalid")
@@ -51,6 +53,19 @@ class AlayaConnectionControllerTest {
         assertEquals(1, binderCalls)
         assertEquals(
             AlayaConnectionUiState.Error(AlayaConnectionError.INVALID_QR, null),
+            controller.state.value,
+        )
+    }
+
+    @Test fun `transport rejection produces a redacted transport policy error`() = runBlocking {
+        val controller = controller(RecordingStore(), binder = { _, _ ->
+            Result.failure(PairingInputException(PairingInputFailure.TRANSPORT_POLICY))
+        })
+
+        controller.submit("pairing-content")
+
+        assertEquals(
+            AlayaConnectionUiState.Error(AlayaConnectionError.TRANSPORT_POLICY, null),
             controller.state.value,
         )
     }
@@ -123,6 +138,75 @@ class AlayaConnectionControllerTest {
         )
     }
 
+    @Test fun `stale read-back does not expose a connected state`() = runBlocking {
+        val staleCredentials = credentials(deviceName = "Existing Device")
+        val controller = controller(
+            store = RecordingStore(
+                readBackAfterSave = staleCredentials,
+                forceReadBackAfterSave = true,
+            ),
+            binder = { _, _ -> Result.success(credentials(deviceName = "New Device")) },
+        )
+
+        controller.submit("pairing-content")
+
+        assertEquals(
+            AlayaConnectionUiState.Error(AlayaConnectionError.STORAGE, null),
+            controller.state.value,
+        )
+    }
+
+    @Test fun `missing read-back does not expose a connected state`() = runBlocking {
+        val controller = controller(
+            store = RecordingStore(forceReadBackAfterSave = true),
+            binder = { _, _ -> Result.success(credentials(deviceName = "New Device")) },
+        )
+
+        controller.submit("pairing-content")
+
+        assertEquals(
+            AlayaConnectionUiState.Error(AlayaConnectionError.STORAGE, null),
+            controller.state.value,
+        )
+    }
+
+    @Test fun `cancellation restores stored state and permits a later submit`() = runBlocking {
+        val originalCredentials = credentials(deviceName = "Existing Device")
+        var attempts = 0
+        val controller = controller(
+            store = RecordingStore(credentials = originalCredentials),
+            binder = { _, _ ->
+                attempts += 1
+                if (attempts == 1) throw CancellationException()
+                Result.success(credentials(deviceName = "New Device"))
+            },
+        )
+
+        val cancellation = runCatching { controller.submit("first") }.exceptionOrNull()
+
+        assertTrue(cancellation is CancellationException)
+        assertEquals(AlayaConnectionUiState.Connected("Existing Device"), controller.state.value)
+        controller.submit("second")
+        assertEquals(2, attempts)
+        assertEquals(AlayaConnectionUiState.Connected("New Device"), controller.state.value)
+    }
+
+    @Test fun `clear and refresh are ignored while binding`() = runBlocking {
+        val originalCredentials = credentials(deviceName = "Existing Device")
+        val bindingResult = CompletableDeferred<Result<AlayaCredentials>>()
+        val store = RecordingStore(credentials = originalCredentials)
+        val controller = controller(store, binder = { _, _ -> bindingResult.await() })
+
+        val submit = async(start = CoroutineStart.UNDISPATCHED) { controller.submit("first") }
+        controller.clear()
+        controller.refresh()
+
+        assertEquals(originalCredentials, store.credentials())
+        assertEquals(AlayaConnectionUiState.Binding, controller.state.value)
+        bindingResult.complete(Result.success(credentials(deviceName = "New Device")))
+        submit.await()
+    }
+
     private fun controller(
         store: AlayaConnectionStore,
         binder: AlayaPairingBinder = AlayaPairingBinder { _, _ -> Result.success(credentials("RayBan Meta")) },
@@ -143,16 +227,24 @@ class AlayaConnectionControllerTest {
     private class RecordingStore(
         credentials: AlayaCredentials? = null,
         private val throwOnSave: Boolean = false,
+        private val readBackAfterSave: AlayaCredentials? = null,
+        private val forceReadBackAfterSave: Boolean = false,
     ) : AlayaConnectionStore {
         private var storedCredentials = credentials
+        private var saved = false
         val events = mutableListOf<String>()
 
-        override fun credentials(): AlayaCredentials? = storedCredentials
+        override fun credentials(): AlayaCredentials? = if (saved && forceReadBackAfterSave) {
+            readBackAfterSave
+        } else {
+            storedCredentials
+        }
 
         override fun save(credentials: AlayaCredentials) {
             if (throwOnSave) throw IllegalStateException("storage unavailable")
             events += "save"
             storedCredentials = credentials
+            saved = true
         }
 
         override fun clear() {

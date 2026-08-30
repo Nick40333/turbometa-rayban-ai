@@ -4,6 +4,7 @@ import com.smartview.glassai.BuildConfig
 import com.google.gson.Gson
 import com.google.gson.JsonParseException
 import com.google.gson.annotations.SerializedName
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
@@ -28,6 +29,11 @@ enum class PairingFailure { EXPIRED, REJECTED, NETWORK, MALFORMED_RESPONSE, SERV
 
 class PairingException(val reason: PairingFailure) : Exception("Alaya pairing failed: $reason")
 
+enum class PairingInputFailure { MALFORMED, TRANSPORT_POLICY }
+
+class PairingInputException(val reason: PairingInputFailure) :
+    IllegalArgumentException("Alaya pairing input rejected: $reason")
+
 enum class AlayaTransportPolicy(internal val allowPrivateCleartext: Boolean) {
     RELEASE_SECURE(allowPrivateCleartext = false),
     LOCAL_DEBUG(allowPrivateCleartext = true),
@@ -38,19 +44,20 @@ object AlayaPairingParser {
         raw: String,
         transportPolicy: AlayaTransportPolicy = AlayaTransportPolicy.RELEASE_SECURE,
     ): PairingTarget {
-        val url = raw.trim().toHttpUrlOrNull() ?: throw IllegalArgumentException("Invalid pairing URL")
-        require(
+        val url = raw.trim().toHttpUrlOrNull()
+            ?: throw PairingInputException(PairingInputFailure.MALFORMED)
+        if (!(
             url.scheme == "https" ||
                 (
                     transportPolicy.allowPrivateCleartext &&
-                        url.scheme == "http" &&
-                        isPrivateCleartextHost(url.host)
-                    )
-        ) {
-            "Pairing URL must use HTTPS; private cleartext is available only in an explicit debug policy"
+                    url.scheme == "http" &&
+                    isPrivateCleartextHost(url.host)
+                )
+        )) {
+            throw PairingInputException(PairingInputFailure.TRANSPORT_POLICY)
         }
         val code = url.queryParameter("code")?.trim().orEmpty()
-        require(code.isNotEmpty()) { "Pairing URL is missing code" }
+        if (code.isEmpty()) throw PairingInputException(PairingInputFailure.MALFORMED)
         val base = url.newBuilder().encodedPath("/").query(null).fragment(null).build()
         return PairingTarget(base, code)
     }
@@ -71,7 +78,7 @@ class AlayaPairingClient(
     private val gson: Gson = Gson(),
 ) {
     suspend fun bind(target: PairingTarget, deviceName: String): Result<AlayaCredentials> = withContext(Dispatchers.IO) {
-        runCatching {
+        val result = runCatching {
             val endpoint = target.gatewayHttpBase.newBuilder().addPathSegments("pair/bind").build()
             val body = gson.toJson(BindRequest(target.code, deviceName))
                 .toRequestBody(JSON_MEDIA_TYPE)
@@ -104,6 +111,10 @@ class AlayaPairingClient(
                 throw PairingException(PairingFailure.NETWORK)
             }
         }
+        result.exceptionOrNull()?.let { error ->
+            if (error is CancellationException) throw error
+        }
+        result
     }
 
     private fun okhttp3.Response.toPairingFailure(): PairingFailure = when (code) {
@@ -129,15 +140,25 @@ class AlayaPairingClient(
     }
 }
 
-fun AlayaPairingClient.asPairingBinder(
-    transportPolicy: AlayaTransportPolicy = if (BuildConfig.DEBUG) {
-        AlayaTransportPolicy.LOCAL_DEBUG
-    } else {
-        AlayaTransportPolicy.RELEASE_SECURE
-    },
+fun AlayaPairingClient.asPairingBinder(): AlayaPairingBinder = pairingBinderForPolicy(
+    pairingTransportPolicyForBuild(BuildConfig.DEBUG),
+)
+
+internal fun pairingTransportPolicyForBuild(isDebugBuild: Boolean): AlayaTransportPolicy = if (isDebugBuild) {
+    AlayaTransportPolicy.LOCAL_DEBUG
+} else {
+    AlayaTransportPolicy.RELEASE_SECURE
+}
+
+private fun AlayaPairingClient.pairingBinderForPolicy(
+    transportPolicy: AlayaTransportPolicy,
 ): AlayaPairingBinder = AlayaPairingBinder { rawPayload, deviceName ->
-    runCatching {
+    try {
         val target = AlayaPairingParser.parse(rawPayload, transportPolicy)
-        bind(target, deviceName).getOrThrow()
+        Result.success(bind(target, deviceName).getOrThrow())
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        Result.failure(error)
     }
 }

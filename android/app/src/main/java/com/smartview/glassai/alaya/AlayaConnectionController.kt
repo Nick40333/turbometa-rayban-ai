@@ -20,7 +20,7 @@ sealed interface AlayaConnectionUiState {
     ) : AlayaConnectionUiState
 }
 
-enum class AlayaConnectionError { INVALID_QR, NETWORK, REJECTED, STORAGE }
+enum class AlayaConnectionError { INVALID_QR, TRANSPORT_POLICY, NETWORK, REJECTED, STORAGE }
 
 class AlayaConnectionController(
     private val store: AlayaConnectionStore,
@@ -35,8 +35,8 @@ class AlayaConnectionController(
     suspend fun submit(rawPayload: String) {
         if (!submitMutex.tryLock()) return
 
-        val previousDeviceName = storedDeviceName()
         try {
+            val previousDeviceName = storedDeviceName()
             val trimmedPayload = rawPayload.trim()
             if (trimmedPayload.isEmpty()) {
                 _state.value = AlayaConnectionUiState.Error(
@@ -59,19 +59,26 @@ class AlayaConnectionController(
             try {
                 store.save(credentials)
                 val savedCredentials = checkNotNull(store.credentials())
+                if (savedCredentials != credentials) throw AlayaStorageException()
                 _state.value = AlayaConnectionUiState.Connected(savedCredentials.deviceName)
+            } catch (error: CancellationException) {
+                throw error
             } catch (_: Exception) {
                 _state.value = AlayaConnectionUiState.Error(
                     reason = AlayaConnectionError.STORAGE,
                     previousDeviceName = previousDeviceName,
                 )
             }
+        } catch (error: CancellationException) {
+            _state.value = stateFromStore()
+            throw error
         } finally {
             submitMutex.unlock()
         }
     }
 
     fun clear() {
+        if (!submitMutex.tryLock()) return
         val previousDeviceName = storedDeviceName()
         try {
             store.clear()
@@ -81,11 +88,18 @@ class AlayaConnectionController(
                 reason = AlayaConnectionError.STORAGE,
                 previousDeviceName = previousDeviceName,
             )
+        } finally {
+            submitMutex.unlock()
         }
     }
 
     fun refresh() {
-        _state.value = stateFromStore()
+        if (!submitMutex.tryLock()) return
+        try {
+            _state.value = stateFromStore()
+        } finally {
+            submitMutex.unlock()
+        }
     }
 
     private suspend fun bind(rawPayload: String): Result<AlayaCredentials> = try {
@@ -110,6 +124,10 @@ class AlayaConnectionController(
     }
 
     private fun Throwable.toConnectionError(): AlayaConnectionError = when (this) {
+        is PairingInputException -> when (reason) {
+            PairingInputFailure.MALFORMED -> AlayaConnectionError.INVALID_QR
+            PairingInputFailure.TRANSPORT_POLICY -> AlayaConnectionError.TRANSPORT_POLICY
+        }
         is IllegalArgumentException -> AlayaConnectionError.INVALID_QR
         is PairingException -> when (reason) {
             PairingFailure.EXPIRED,
