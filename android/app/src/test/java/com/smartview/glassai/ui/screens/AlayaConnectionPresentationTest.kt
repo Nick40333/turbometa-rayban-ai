@@ -114,4 +114,27 @@ class AlayaConnectionPresentationTest {
             ).containsMatchIn(manifest),
         )
     }
+
+    @Test
+    fun `production settings navigation and submit call sites remain wired`() {
+        val settings = File("src/main/java/com/smartview/glassai/ui/screens/SettingsScreen.kt").readText()
+        val navigation = File("src/main/java/com/smartview/glassai/ui/navigation/Navigation.kt").readText()
+        val screen = File("src/main/java/com/smartview/glassai/ui/screens/AlayaConnectionScreen.kt").readText()
+
+        assertTrue(
+            settings.contains(
+                """onClick = settingsAlayaConnectionOnClick(onNavigateToAlayaConnection)""",
+            ),
+        )
+        assertTrue(
+            navigation.contains(
+                """onNavigateToAlayaConnection = {
+                        navigateToAlayaConnection(navController::navigate)""",
+            ),
+        )
+        assertTrue(navigation.contains("composable(Screen.AlayaConnection.route)"))
+        assertTrue(screen.contains("submitCoordinator.submitManual()"))
+        assertTrue(screen.contains("submitCoordinator.submitScan(result.contents)"))
+        assertTrue(screen.contains("scannedInput ?: return"))
+    }
 }
