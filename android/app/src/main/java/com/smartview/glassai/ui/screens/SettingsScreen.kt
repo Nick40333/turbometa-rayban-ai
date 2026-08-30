@@ -38,7 +38,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.smartview.glassai.R
+import com.smartview.glassai.alaya.EncryptedAlayaConnectionStore
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import com.smartview.glassai.managers.AlibabaEndpoint
@@ -71,9 +75,28 @@ fun SettingsScreen(
     onBackClick: () -> Unit,
     onNavigateToRecords: () -> Unit,
     onNavigateToQuickVisionMode: () -> Unit = {},
-    onNavigateToLiveAIMode: () -> Unit = {}
+    onNavigateToLiveAIMode: () -> Unit = {},
+    onNavigateToAlayaConnection: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    fun alayaConnectionSummary(): String = try {
+        EncryptedAlayaConnectionStore(context).credentials()?.deviceName?.let { deviceName ->
+            context.getString(R.string.alaya_connected_summary, deviceName)
+        } ?: context.getString(R.string.alaya_disconnected)
+    } catch (_: Exception) {
+        context.getString(R.string.alaya_disconnected)
+    }
+    var alayaConnectionSummary by remember(context) { mutableStateOf(alayaConnectionSummary()) }
+    DisposableEffect(context, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                alayaConnectionSummary = alayaConnectionSummary()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val voiceShortcutStore = remember(context) { DataStoreVoiceShortcutStore(context) }
     val customVoiceShortcuts by voiceShortcutStore.observe().collectAsState(initial = emptyList())
     val voiceShortcutScope = rememberCoroutineScope()
@@ -534,6 +557,16 @@ fun SettingsScreen(
                     title = stringResource(R.string.video_quality),
                     subtitle = stringResource(viewModel.getSelectedQuality().displayNameResId),
                     onClick = { viewModel.showQualityDialog() }
+                )
+            }
+
+            // Data Section
+            SettingsSection(title = stringResource(R.string.alaya_connection)) {
+                SettingsItem(
+                    icon = Icons.Default.QrCodeScanner,
+                    title = stringResource(R.string.alaya_connection),
+                    subtitle = alayaConnectionSummary,
+                    onClick = onNavigateToAlayaConnection,
                 )
             }
 

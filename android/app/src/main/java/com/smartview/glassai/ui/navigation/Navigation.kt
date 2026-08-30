@@ -49,6 +49,7 @@ sealed class Screen(val route: String) {
     object RTMPStream : Screen("rtmp_stream")
     object QuickVisionMode : Screen("quick_vision_mode")
     object LiveAIMode : Screen("live_ai_mode")
+    object AlayaConnection : Screen("alaya_connection")
 }
 
 sealed class BottomNavItem(
@@ -264,6 +265,9 @@ fun TurboMetaNavigation(
                     },
                     onNavigateToLiveAIMode = {
                         navController.navigate(Screen.LiveAIMode.route)
+                    },
+                    onNavigateToAlayaConnection = {
+                        navController.navigate(Screen.AlayaConnection.route)
                     }
                 )
             }
@@ -322,6 +326,12 @@ fun TurboMetaNavigation(
                     onBackClick = {
                         navController.popBackStack()
                     }
+                )
+            }
+
+            composable(Screen.AlayaConnection.route) {
+                AlayaConnectionScreen(
+                    onBackClick = { navController.popBackStack() },
                 )
             }
         }

@@ -9,6 +9,7 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28"
         tools:ignore="ScopedStorage" />
@@ -65,6 +66,12 @@
         <activity
             android:name=".diagnostics.GlassesMicProbeActivity"
             android:exported="false"
+            android:theme="@style/Theme.TurboMeta" />
+
+        <activity
+            android:name=".ui.scanner.AlayaQrScannerActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
             android:theme="@style/Theme.TurboMeta" />
 
         <!-- FileProvider for sharing photos -->
