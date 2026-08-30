@@ -1,5 +1,6 @@
 package com.smartview.glassai.alaya
 
+import com.smartview.glassai.BuildConfig
 import com.google.gson.Gson
 import com.google.gson.JsonParseException
 import com.google.gson.annotations.SerializedName
@@ -125,5 +126,18 @@ class AlayaPairingClient(
 
     private companion object {
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}
+
+fun AlayaPairingClient.asPairingBinder(
+    transportPolicy: AlayaTransportPolicy = if (BuildConfig.DEBUG) {
+        AlayaTransportPolicy.LOCAL_DEBUG
+    } else {
+        AlayaTransportPolicy.RELEASE_SECURE
+    },
+): AlayaPairingBinder = AlayaPairingBinder { rawPayload, deviceName ->
+    runCatching {
+        val target = AlayaPairingParser.parse(rawPayload, transportPolicy)
+        bind(target, deviceName).getOrThrow()
     }
 }
