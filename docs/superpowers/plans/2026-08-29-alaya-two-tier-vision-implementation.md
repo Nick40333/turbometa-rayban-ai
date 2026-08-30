@@ -15,8 +15,8 @@
 - Preserve all existing uncommitted Android work; stage only files belonging to the current task.
 - Do not modify Ray-Ban firmware or Meta DAT pairing/capture behavior.
 - Use the existing local “小乐” wake-word flow and Android TTS output.
-- Use the confirmed Ray-Ban Bluetooth HFP/SCO input for both local wake detection and the post-wake command; this feature must never open the phone microphone.
-- If the glasses input route is unavailable, report the error and keep wake detection disabled without falling back to the phone microphone.
+- Use one foreground-service-owned phone `AudioRecord` for both local wake detection and the post-wake command.
+- Pause wake/command processing during TTS; keep Ray-Ban Meta as the camera and preferred audio-output device.
 - Never log pairing codes, complete pairing URLs, or raw device tokens.
 - Remote Gateway URLs require HTTPS/WSS; cleartext is accepted only for loopback and RFC1918 private IPv4 addresses.
 - Level 1 timeout is 15 seconds; Level 2 first-event timeout is 20 seconds and overall timeout is 60 seconds.
@@ -31,8 +31,8 @@
 - `android/app/src/main/java/com/smartview/glassai/alaya/AlayaPairing.kt`: pairing URL validation and HTTP bind exchange.
 - `android/app/src/main/java/com/smartview/glassai/alaya/AlayaCredentialStore.kt`: Keystore-backed paired-device persistence.
 - `android/app/src/main/java/com/smartview/glassai/alaya/AlayaGatewayClient.kt`: WebSocket v3 handshake, request correlation, streaming chat, and reconnect state.
-- `android/app/src/main/java/com/smartview/glassai/alaya/AlayaGlassesAsrClient.kt`: binary PCM streaming to Alaya glasses ASR.
-- `android/app/src/main/java/com/smartview/glassai/audio/GlassesWakeAndCommandCapture.kt`: continuous glasses-HFP PCM ownership, local wake detection, and bounded post-wake command capture.
+- `android/app/src/main/java/com/smartview/glassai/alaya/AlayaStreamingAsrClient.kt`: binary phone PCM streaming to Alaya glasses ASR endpoint.
+- `android/app/src/main/java/com/smartview/glassai/audio/PhoneWakeAndCommandCapture.kt`: continuous phone PCM ownership, local wake detection, and bounded post-wake command capture.
 - `android/app/src/main/java/com/smartview/glassai/alaya/VisionTierRouter.kt`: deterministic local routing rules.
 - `android/app/src/main/java/com/smartview/glassai/alaya/AlayaVisionOrchestrator.kt`: Level 1, Level 2, and provider fallback orchestration.
 - `android/app/src/main/java/com/smartview/glassai/viewmodels/AlayaSettingsViewModel.kt`: settings presentation and pairing/test-connection commands.
@@ -42,7 +42,7 @@
 
 ---
 
-### Task 0: Target-Device Glasses Microphone Feasibility Gate
+### Task 0: Target-Device Glasses Microphone Feasibility Gate — Completed, Superseded
 
 **Files:**
 - Create: `android/app/src/main/java/com/smartview/glassai/diagnostics/GlassesMicProbe.kt`
@@ -83,7 +83,7 @@ Pass criteria: route remains Bluetooth SCO, no phone-mic fallback, at least 9/10
 
 - [ ] **Step 6: Gate decision**
 
-If any pass criterion fails, stop before Task 1 and report the measured hardware/firmware limitation. Do not continue by substituting the phone microphone. If all criteria pass, commit the probe and report:
+The gate failed on the target OPPO/ColorOS device and was recorded in `android/docs/alaya-glasses-mic-feasibility.md`. On 2026-08-29 the user explicitly approved substituting the phone microphone, so Task 1 may proceed under the revised global constraints. The diagnostic probe remains debug-only evidence.
 
 ```powershell
 git add -- android/app/src/main/java/com/smartview/glassai/diagnostics/GlassesMicProbe.kt android/app/src/main/java/com/smartview/glassai/diagnostics/GlassesMicProbeActivity.kt android/app/src/test/java/com/smartview/glassai/diagnostics/GlassesMicProbeStateTest.kt android/docs/alaya-glasses-mic-feasibility.md
@@ -500,21 +500,18 @@ git commit -m "feat(android): orchestrate two-level Alaya vision"
 
 ---
 
-### Task 6: Continuous Glasses-Microphone Wake and Alaya Streaming ASR
+### Task 6: Continuous Phone-Microphone Wake and Alaya Streaming ASR
 
 **Files:**
-- Create: `android/app/src/main/java/com/smartview/glassai/alaya/AlayaGlassesAsrClient.kt`
-- Create: `android/app/src/main/java/com/smartview/glassai/audio/GlassesWakeAndCommandCapture.kt`
-- Create: `android/app/src/main/java/com/smartview/glassai/audio/AudioInputRoute.kt`
-- Modify: `android/app/src/main/java/com/smartview/glassai/managers/BluetoothAudioManager.kt`
-- Create: `android/app/src/test/java/com/smartview/glassai/alaya/AlayaGlassesAsrClientTest.kt`
-- Create: `android/app/src/test/java/com/smartview/glassai/audio/GlassesWakeAndCommandCaptureTest.kt`
+- Create: `android/app/src/main/java/com/smartview/glassai/alaya/AlayaStreamingAsrClient.kt`
+- Create: `android/app/src/main/java/com/smartview/glassai/audio/PhoneWakeAndCommandCapture.kt`
+- Create: `android/app/src/test/java/com/smartview/glassai/alaya/AlayaStreamingAsrClientTest.kt`
+- Create: `android/app/src/test/java/com/smartview/glassai/audio/PhoneWakeAndCommandCaptureTest.kt`
 
 **Interfaces:**
-- Produces: `suspend fun AlayaGlassesAsrClient.transcribe(pcm: Flow<ByteArray>, sessionId: String, language: String = "zh"): AsrResult`.
-- Produces: `interface AudioInputRoute { suspend fun acquireGlassesInput(timeoutMs: Long): Result<Unit>; fun releaseGlassesInput() }`.
-- Produces: `suspend fun GlassesWakeAndCommandCapture.startListening()` and a flow of `WakeDetected`, `CommandFinal`, `NoSpeech`, and `GlassesUnavailable` events.
-- Consumes: the existing `BluetoothAudioManager`, with a confirmed SCO-connected state rather than optimistic `startBluetoothSco()` completion.
+- Produces: `suspend fun AlayaStreamingAsrClient.transcribe(pcm: Flow<ByteArray>, sessionId: String, language: String = "zh"): AsrResult`.
+- Produces: `suspend fun PhoneWakeAndCommandCapture.startListening()` and a flow of `WakeDetected`, `CommandFinal`, `NoSpeech`, and `PhoneMicrophoneUnavailable` events.
+- Consumes: one `AudioRecord(MediaRecorder.AudioSource.MIC, 16000, CHANNEL_IN_MONO, ENCODING_PCM_16BIT, ...)` owned by the wake foreground service.
 
 - [ ] **Step 1: Write failing ASR protocol tests using a real MockWebServer WebSocket**
 
@@ -528,7 +525,7 @@ Assert subsequent frames are binary PCM, `{"action":"stop"}` follows end of inpu
 
 - [ ] **Step 2: Run ASR RED**
 
-Run: `cd android && ./gradlew.bat testDebugUnitTest --tests "*.AlayaGlassesAsrClientTest"`
+Run: `cd android && ./gradlew.bat testDebugUnitTest --tests "*.AlayaStreamingAsrClientTest"`
 
 Expected: compilation fails because the ASR client is absent.
 
@@ -536,35 +533,37 @@ Expected: compilation fails because the ASR client is absent.
 
 Convert the paired Gateway base URL to `/remote/ws/glasses-asr?device_token=<token>` without logging the URL. Open a dedicated OkHttp WebSocket, send configuration, forward PCM16 mono chunks as binary messages, send stop, and complete only from the server's final event.
 
-- [ ] **Step 4: Write failing continuous glasses-audio ownership tests**
+- [ ] **Step 4: Write failing continuous phone-audio ownership tests**
 
-Use fake route and recorder boundaries, exercising the real capture coordinator:
+Use fake recorder boundaries, exercising the real capture coordinator. Assert the recorder opens once, wake and command frames share it, silence returns `NoSpeech`, and TTS pauses samples before sherpa sees them.
 
 ```kotlin
-@Test fun `wake detector receives pcm only after glasses route confirmation`() = runTest {
+@Test fun `wake detector and command capture share one phone recorder`() = runTest {
     capture.startListening()
-    assertEquals(listOf("glasses.acquire", "record.start", "sherpa.accept"), events.take(3))
+    capture.onWakeDetected()
+    assertEquals(1, recorder.openCount)
+    assertTrue(events.containsAll(listOf("sherpa.accept", "command.buffer")))
 }
 
-@Test fun `unavailable glasses input never opens any phone or glasses recorder`() = runTest {
-    route.result = Result.failure(GlassesInputUnavailable)
+@Test fun `missing phone microphone permission does not open recorder`() = runTest {
+    microphone.permissionGranted = false
     capture.startListening()
-    assertFalse(events.contains("record.start"))
-    assertFalse(events.any { it.startsWith("phone.") })
+    assertEquals(0, recorder.openCount)
+    assertEquals(PhoneMicrophoneUnavailable, capture.events.first())
 }
 ```
 
-Also test 5-second route timeout, wake detection switching the same PCM stream to command buffering without reopening `AudioRecord`, silence returning `NoSpeech`, TTS pausing samples before sherpa sees them, route loss producing `GlassesUnavailable`, and post-TTS reacquisition before listening resumes.
+Also test wake detection switching the same PCM stream to command buffering without reopening `AudioRecord`, silence returning `NoSpeech`, TTS pausing samples before sherpa sees them, recorder failure producing `PhoneMicrophoneUnavailable`, and post-TTS listening resumption.
 
 - [ ] **Step 5: Run capture RED**
 
-Run: `cd android && ./gradlew.bat testDebugUnitTest --tests "*.GlassesWakeAndCommandCaptureTest"`
+Run: `cd android && ./gradlew.bat testDebugUnitTest --tests "*.PhoneWakeAndCommandCaptureTest"`
 
 Expected: missing capture types.
 
-- [ ] **Step 6: Implement confirmed HFP/SCO capture**
+- [ ] **Step 6: Implement single-recorder phone capture**
 
-Refine `BluetoothAudioManager` so acquisition suspends until the Bluetooth communication device is confirmed. On supported Android versions, select the connected Bluetooth communication device; retain SCO compatibility behavior for the project's API floor. After confirmation, open one foreground-service-owned `AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 16000, CHANNEL_IN_MONO, ENCODING_PCM_16BIT, ...)`. Feed every listening-state frame to sherpa; after wake, feed subsequent frames to Alaya ASR without changing devices or opening a second recorder.
+Open one foreground-service-owned `AudioRecord(MediaRecorder.AudioSource.MIC, 16000, CHANNEL_IN_MONO, ENCODING_PCM_16BIT, ...)`. Feed every listening-state frame to sherpa; after wake, feed subsequent frames to Alaya ASR without closing or opening a second recorder.
 
 Use amplitude-based speech start/trailing-silence detection only to decide when to send stop: 1.2 seconds trailing silence after speech, 8 seconds overall. Alaya final text remains authoritative.
 
@@ -574,12 +573,11 @@ Run: `cd android && ./gradlew.bat testDebugUnitTest`
 
 Expected: PASS.
 
-- [ ] **Step 8: Commit Task 6 files, patch-staging the existing Bluetooth manager**
+- [ ] **Step 8: Commit Task 6 files**
 
 ```powershell
-git add -- android/app/src/main/java/com/smartview/glassai/alaya/AlayaGlassesAsrClient.kt android/app/src/main/java/com/smartview/glassai/audio/GlassesWakeAndCommandCapture.kt android/app/src/main/java/com/smartview/glassai/audio/AudioInputRoute.kt android/app/src/test/java/com/smartview/glassai/alaya/AlayaGlassesAsrClientTest.kt android/app/src/test/java/com/smartview/glassai/audio/GlassesWakeAndCommandCaptureTest.kt
-git add -p -- android/app/src/main/java/com/smartview/glassai/managers/BluetoothAudioManager.kt
-git commit -m "feat(android): capture Alaya commands from glasses mic"
+git add -- android/app/src/main/java/com/smartview/glassai/alaya/AlayaStreamingAsrClient.kt android/app/src/main/java/com/smartview/glassai/audio/PhoneWakeAndCommandCapture.kt android/app/src/test/java/com/smartview/glassai/alaya/AlayaStreamingAsrClientTest.kt android/app/src/test/java/com/smartview/glassai/audio/PhoneWakeAndCommandCaptureTest.kt
+git commit -m "feat(android): capture Alaya commands from phone mic"
 ```
 
 ---
@@ -620,11 +618,11 @@ val analysis = analysisCoordinator.analyze(
 )
 ```
 
-Consume `GlassesWakeAndCommandCapture` events from the foreground wake service. `CommandFinal` supplies `utterance`; `NoSpeech` uses the literal default “看看这是什么”. `GlassesUnavailable` reports “眼镜麦克风不可用” and ends without capturing from the phone. Save the final text and model label through existing `QuickVisionStorage`, broadcast the result, and call `speakAndWait` before marking the service finished.
+Consume `PhoneWakeAndCommandCapture` events from the foreground wake service. `CommandFinal` supplies `utterance`; `NoSpeech` uses the literal default “看看这是什么”. `PhoneMicrophoneUnavailable` reports “手机麦克风不可用”. Save the final text and model label through existing `QuickVisionStorage`, broadcast the result, and call `speakAndWait` before marking the service finished.
 
 - [ ] **Step 4: Preserve wake lockout through TTS completion**
 
-Ensure the wake foreground service owns the glasses recorder, pauses PCM delivery before TTS, and resumes only after `speakAndWait` plus confirmed HFP/SCO reacquisition. Rename the legacy Porcupine service/class in a focused refactor if it still owns the wake lifecycle; no Picovoice dependency may be reintroduced.
+Ensure the wake foreground service owns the phone recorder, pauses wake/command PCM delivery before TTS, and resumes only after `speakAndWait`. Rename the legacy Porcupine service/class in a focused refactor if it still owns the wake lifecycle; no Picovoice dependency may be reintroduced.
 
 - [ ] **Step 5: Run GREEN and build**
 
@@ -778,7 +776,7 @@ Use `adb devices` to confirm an authorized device, then install the debug APK wi
 5. Revoking the phone in Alaya requires re-pairing while provider vision still works.
 6. A sensitive tool request waits for explicit approval.
 7. Speaking output does not retrigger the wake-word service.
-8. Disconnecting the Ray-Ban HFP input reports “眼镜麦克风不可用” and never records the command through the phone microphone.
+8. With the phone at expected carrying distance, wake and command recognition remain usable; Bluetooth output plays the result through the glasses when connected.
 
 - [ ] **Step 5: Verify secrets and regressions**
 

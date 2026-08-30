@@ -177,8 +177,8 @@ class OmniRealtimeService(
         }
     }
 
-    fun startRecording() {
-        if (_isRecording.value) return
+    fun startRecording(): Boolean {
+        if (_isRecording.value) return true
 
         try {
             val sampleRate = getSampleRate()
@@ -194,7 +194,9 @@ class OmniRealtimeService(
 
             if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
                 Log.e(TAG, "Failed to initialize AudioRecord")
-                return
+                audioRecord?.release()
+                audioRecord = null
+                return false
             }
 
             audioRecord?.startRecording()
@@ -210,12 +212,19 @@ class OmniRealtimeService(
                     }
                 }
             }
+            return true
         } catch (e: SecurityException) {
             Log.e(TAG, "Microphone permission denied")
             _errorMessage.value = "Microphone permission denied"
+            audioRecord?.release()
+            audioRecord = null
+            return false
         } catch (e: Exception) {
             Log.e(TAG, "Error starting recording: ${e.message}")
             _errorMessage.value = e.message
+            audioRecord?.release()
+            audioRecord = null
+            return false
         }
     }
 
@@ -231,8 +240,8 @@ class OmniRealtimeService(
      * 切换音频源
      * @param source 目标音频源
      */
-    fun switchAudioSource(source: BluetoothAudioManager.AudioSource) {
-        if (currentAudioSource == source) return
+    fun switchAudioSource(source: BluetoothAudioManager.AudioSource): Boolean {
+        if (currentAudioSource == source) return true
 
         val wasRecording = _isRecording.value
 
@@ -247,10 +256,11 @@ class OmniRealtimeService(
 
         // 如果之前在录音，重新启动
         if (wasRecording) {
-            startRecording()
+            return startRecording()
         }
 
         Log.d(TAG, "音频源已切换到: $source")
+        return true
     }
 
     fun updateVideoFrame(frame: Bitmap) {

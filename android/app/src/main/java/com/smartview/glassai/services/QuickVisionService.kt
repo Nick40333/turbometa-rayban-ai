@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
@@ -16,8 +17,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.meta.wearable.dat.camera.StreamSession
@@ -30,23 +31,42 @@ import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.selectors.AutoDeviceSelector
 import com.smartview.glassai.MainActivity
 import com.smartview.glassai.R
+import com.smartview.glassai.alaya.AlayaConnectionState
+import com.smartview.glassai.alaya.AlayaGatewayClient
+import com.smartview.glassai.alaya.AlayaVisionOrchestrator
+import com.smartview.glassai.alaya.AndroidBitmapImageEncoder
+import com.smartview.glassai.alaya.EncryptedAlayaConnectionStore
+import com.smartview.glassai.alaya.GatewayAlayaVisionPort
+import com.smartview.glassai.alaya.TurboMetaFallbackVisionAdapter
+import com.smartview.glassai.alaya.VisionTierRouter
 import com.smartview.glassai.data.QuickVisionStorage
 import com.smartview.glassai.managers.APIProviderManager
 import com.smartview.glassai.managers.QuickVisionModeManager
+import com.smartview.glassai.services.tts.AndroidTtsEngineFactory
+import com.smartview.glassai.services.tts.HandlerTtsScheduler
+import com.smartview.glassai.services.tts.TtsCoordinator
+import com.smartview.glassai.services.tts.TtsEngineCandidate
+import com.smartview.glassai.services.tts.TtsEngineSelector
+import com.smartview.glassai.services.tts.TtsEvent
+import com.smartview.glassai.services.tts.TtsStatus
+import com.smartview.glassai.services.tts.TtsUtteranceOutcome
 import com.smartview.glassai.utils.APIKeyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
 import java.io.ByteArrayOutputStream
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
 import kotlin.coroutines.resume
 
 /**
@@ -55,12 +75,14 @@ import kotlin.coroutines.resume
  * Flow: Start stream → Capture photo → Stop stream → Analyze with Vision API → TTS announce
  * 1:1 port from iOS QuickVisionService
  */
-class QuickVisionService : Service(), TextToSpeech.OnInitListener {
+class QuickVisionService : Service() {
 
     companion object {
         private const val TAG = "QuickVisionService"
         private const val NOTIFICATION_ID = 1002
         private const val CHANNEL_ID = "quick_vision_channel"
+        private const val TTS_INITIALIZATION_TIMEOUT_MS = 10_000L
+        private const val TTS_UTTERANCE_TIMEOUT_MS = 30_000L
 
         // Service actions
         const val ACTION_CAPTURE_AND_ANALYZE = "com.smartview.glassai.CAPTURE_AND_ANALYZE"
@@ -72,17 +94,22 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
         const val EXTRA_RESULT = "analysis_result"
         const val EXTRA_ERROR = "analysis_error"
         const val EXTRA_STATUS = "status"
+        const val EXTRA_UTTERANCE = "utterance"
     }
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private var tts: TextToSpeech? = null
-    private var isTtsReady = false
-    private var ttsInitLatch = CountDownLatch(1)
+    private lateinit var ttsCoordinator: TtsCoordinator
+    private var serviceDestroyed = false
     private lateinit var apiKeyManager: APIKeyManager
     private lateinit var providerManager: APIProviderManager
     private lateinit var visionService: VisionAPIService
     private lateinit var quickVisionStorage: QuickVisionStorage
     private lateinit var modeManager: QuickVisionModeManager
+    private lateinit var alayaStore: EncryptedAlayaConnectionStore
+    private lateinit var alayaHttpClient: OkHttpClient
+    private lateinit var alayaGateway: AlayaGatewayClient
+    private lateinit var alayaResources: QuickVisionAlayaResources
+    private lateinit var analysisCoordinator: QuickVisionAnalysisCoordinator<Bitmap>
     private val mainHandler = Handler(Looper.getMainLooper())
     private var systemLocale: Locale = Locale.getDefault()  // 系统语言，用于状态提示
     private var outputLocale: Locale = Locale.US  // 输出语言，用于AI回复
@@ -106,43 +133,29 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
         visionService = VisionAPIService(apiKeyManager, providerManager, this)
         quickVisionStorage = QuickVisionStorage.getInstance(this)
         modeManager = QuickVisionModeManager.getInstance(this)
+        alayaStore = EncryptedAlayaConnectionStore(this)
+        alayaHttpClient = OkHttpClient()
+        alayaGateway = AlayaGatewayClient(alayaHttpClient)
+        alayaResources = QuickVisionAlayaResources(
+            closeGateway = { alayaGateway.close() },
+            evictConnections = { alayaHttpClient.connectionPool.evictAll() },
+            shutdownDispatcher = { alayaHttpClient.dispatcher.executorService.shutdown() },
+        )
+        val alayaPort = GatewayAlayaVisionPort(alayaGateway)
+        val orchestrator = AlayaVisionOrchestrator(
+            VisionTierRouter(),
+            alayaStore,
+            alayaPort,
+            TurboMetaFallbackVisionAdapter(visionService),
+            AndroidBitmapImageEncoder(),
+        )
+        analysisCoordinator = QuickVisionAnalysisCoordinator(
+            AlayaOrchestratorQuickVisionAnalyzer(orchestrator),
+        ) { providerManager.selectedModel.value }
 
-        // Initialize TTS
-        tts = TextToSpeech(this, this)
-    }
-
-    override fun onInit(status: Int) {
-        Log.d(TAG, "TTS onInit called with status: $status")
-        if (status == TextToSpeech.SUCCESS) {
-            // 保存系统语言（用于状态提示）
-            systemLocale = Locale.getDefault()
-
-            // 保存输出语言（用于AI回复）
-            val language = apiKeyManager.getOutputLanguage()
-            outputLocale = when (language) {
-                "zh-CN" -> Locale.CHINESE
-                "en-US" -> Locale.US
-                "ja-JP" -> Locale.JAPANESE
-                "ko-KR" -> Locale.KOREAN
-                "es-ES" -> Locale("es", "ES")
-                "fr-FR" -> Locale.FRENCH
-                else -> Locale.US
-            }
-
-            // 初始使用系统语言（状态提示用）
-            val result = tts?.setLanguage(systemLocale)
-            isTtsReady = result != TextToSpeech.LANG_MISSING_DATA &&
-                    result != TextToSpeech.LANG_NOT_SUPPORTED
-
-            tts?.setSpeechRate(1.1f)
-
-            if (!isTtsReady) {
-                tts?.setLanguage(Locale.getDefault())
-                isTtsReady = true
-            }
-            Log.d(TAG, "TTS initialized - system: $systemLocale, output: $outputLocale")
-        }
-        ttsInitLatch.countDown()
+        systemLocale = Locale.getDefault()
+        outputLocale = outputLocaleFor(apiKeyManager.getOutputLanguage())
+        initializeTts()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -152,9 +165,9 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
         broadcastStatus("started")
 
         when (intent?.action) {
-            ACTION_CAPTURE_AND_ANALYZE -> captureAndAnalyze()
+            ACTION_CAPTURE_AND_ANALYZE -> captureAndAnalyze(intent.getStringExtra(EXTRA_UTTERANCE))
             ACTION_STOP -> stopService()
-            else -> captureAndAnalyze()
+            else -> captureAndAnalyze(intent?.getStringExtra(EXTRA_UTTERANCE))
         }
 
         return START_NOT_STICKY
@@ -162,12 +175,13 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         Log.d(TAG, "Service onDestroy")
-        cleanup()
+        serviceDestroyed = true
         scope.cancel()
-        tts?.stop()
-        tts?.shutdown()
+        runBlocking(Dispatchers.IO) { closeAlayaResources() }
+        if (::ttsCoordinator.isInitialized) ttsCoordinator.destroy()
+        cleanup()
 
-        // Broadcast finished so PorcupineWakeWordService can reset isProcessing
+        // Keep the existing completion broadcast available to Quick Vision observers.
         broadcastStatus("finished")
         super.onDestroy()
     }
@@ -182,24 +196,12 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
         capturedFrame = null
     }
 
-    private fun captureAndAnalyze() {
+    private fun captureAndAnalyze(intentUtterance: String?) {
         Log.d(TAG, "captureAndAnalyze called")
 
         scope.launch {
             try {
-                // Wait for TTS to initialize
-                withTimeoutOrNull(2000) {
-                    suspendCancellableCoroutine<Unit> { continuation ->
-                        if (isTtsReady) {
-                            continuation.resume(Unit)
-                        } else {
-                            Thread {
-                                ttsInitLatch.await()
-                                mainHandler.post { continuation.resume(Unit) }
-                            }.start()
-                        }
-                    }
-                }
+                awaitTtsReady(TTS_INITIALIZATION_TIMEOUT_MS)
 
                 // 1. Announce "正在识别"
                 val lookingText = getLocalizedString("looking")
@@ -210,9 +212,8 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
                 val hasDevice = deviceSelector.activeDevice(Wearables.devices).first() != null
                 if (!hasDevice) {
                     Log.e(TAG, "No device connected")
-                    speak(getLocalizedString("no_device"))
+                    speakAndWait(getLocalizedString("no_device"))
                     broadcastStatus("error")
-                    delay(2000)
                     finishService()
                     return@launch
                 }
@@ -272,39 +273,24 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
                     updateNotification(getLocalizedString("analyzing"))
 
                     val language = apiKeyManager.getOutputLanguage()
-                    val result = visionService.quickVision(image, language)
+                    ensureAlayaConnected()
+                    val utterance = intentUtterance?.takeIf(String::isNotBlank) ?: "看看这是什么"
+                    val analysis = analysisCoordinator.analyze(image, utterance, language)
+                    Log.d(TAG, "Analysis completed with model=${analysis.modelLabel}")
 
-                    result.fold(
-                        onSuccess = { description ->
-                            Log.d(TAG, "Analysis result: $description")
-
-                            // Save record with thumbnail
-                            val prompt = modeManager.getPrompt()
-                            val currentMode = modeManager.currentMode.value
-                            val visionModel = providerManager.selectedModel.value
-                            quickVisionStorage.saveRecord(
-                                bitmap = image,
-                                prompt = prompt,
-                                result = description,
-                                mode = currentMode,
-                                visionModel = visionModel
-                            )
-                            Log.d(TAG, "Record saved with thumbnail")
-
-                            broadcastResult(description)
-                            broadcastStatus("complete")
-                            speakAndWait(description, useOutputLocale = true)  // AI回复使用输出语言
-                        },
-                        onFailure = { error ->
-                            Log.e(TAG, "Analysis failed: ${error.message}")
-                            speak(getLocalizedString("analysis_failed"))
-                            broadcastError(error.message ?: "Unknown error")
-                            broadcastStatus("error")
-                        }
+                    quickVisionStorage.saveRecord(
+                        bitmap = image,
+                        prompt = utterance,
+                        result = analysis.resultText,
+                        mode = modeManager.currentMode.value,
+                        visionModel = analysis.modelLabel,
                     )
+                    broadcastResult(analysis.resultText)
+                    broadcastStatus("complete")
+                    speakAndWait(analysis.spokenText, useOutputLocale = true)
                 } else {
                     Log.e(TAG, "No frame captured")
-                    speak(getLocalizedString("no_image"))
+                    speakAndWait(getLocalizedString("no_image"))
                     broadcastStatus("error")
                 }
 
@@ -313,12 +299,28 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
 
             } catch (e: Exception) {
                 Log.e(TAG, "Error in captureAndAnalyze: ${e.message}", e)
-                speak(getLocalizedString("error"))
+                speakAndWait(getLocalizedString("error"))
                 broadcastStatus("error")
-                delay(2000)
                 finishService()
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    closeAlayaResources()
+                }
             }
         }
+    }
+
+    private suspend fun closeAlayaResources() {
+        if (::alayaResources.isInitialized) alayaResources.close()
+    }
+
+    private suspend fun ensureAlayaConnected() {
+        if (alayaGateway.state.value == AlayaConnectionState.READY) return
+        val credentials = alayaStore.credentials() ?: return
+        val localDeviceId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+            ?: "turbometa-android"
+        runCatching { alayaGateway.connect(credentials, localDeviceId) }
+            .onFailure { Log.w(TAG, "Alaya Gateway unavailable; provider fallback will be used") }
     }
 
     private fun convertVideoFrameToBitmap(videoFrame: VideoFrame): Bitmap? {
@@ -360,40 +362,110 @@ class QuickVisionService : Service(), TextToSpeech.OnInitListener {
         return output
     }
 
-    private fun speak(text: String, useOutputLocale: Boolean = false) {
-        if (!isTtsReady || text.isBlank()) return
-        // 根据需要切换语言
-        tts?.setLanguage(if (useOutputLocale) outputLocale else systemLocale)
-        Log.d(TAG, "Speaking: $text (locale: ${if (useOutputLocale) outputLocale else systemLocale})")
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "qv_${System.currentTimeMillis()}")
+    private fun initializeTts() {
+        val configuredDefault = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.TTS_DEFAULT_SYNTH,
+        )
+        val candidates = TtsEngineSelector.orderedCandidates(
+            configuredDefaultEngine = configuredDefault,
+            installedEngines = discoverTtsEngines(),
+        )
+        Log.i(TAG, "TTS configured default package=${configuredDefault ?: "none"}")
+        ttsCoordinator = TtsCoordinator(
+            candidates = candidates.map(TtsEngineCandidate::packageName),
+            factory = AndroidTtsEngineFactory(this),
+            scheduler = HandlerTtsScheduler(mainHandler),
+            systemPromptLocale = systemLocale,
+            outputLocale = outputLocale,
+            initTimeoutMs = TTS_INITIALIZATION_TIMEOUT_MS,
+            utteranceTimeoutMs = TTS_UTTERANCE_TIMEOUT_MS,
+            onEvent = ::logTtsEvent,
+            onUnavailable = {
+                Log.e(TAG, "No enabled TTS engine initialized; enable a Text-to-Speech engine in Android settings")
+            },
+        )
+        ttsCoordinator.start()
     }
 
-    private suspend fun speakAndWait(text: String, useOutputLocale: Boolean = false) = suspendCancellableCoroutine<Unit> { continuation ->
-        if (!isTtsReady || text.isBlank()) {
-            continuation.resume(Unit)
-            return@suspendCancellableCoroutine
+    private fun discoverTtsEngines(): List<TtsEngineCandidate> = packageManager
+        .queryIntentServices(
+            Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE),
+            PackageManager.MATCH_ALL,
+        )
+        .map { resolveInfo ->
+            val serviceInfo = resolveInfo.serviceInfo
+            TtsEngineCandidate(
+                packageName = serviceInfo.packageName,
+                enabled = serviceInfo.enabled && serviceInfo.applicationInfo.enabled,
+            )
         }
+        .distinctBy(TtsEngineCandidate::packageName)
 
-        val utteranceId = "qv_${System.currentTimeMillis()}"
+    private suspend fun awaitTtsReady(timeoutMs: Long): Boolean {
+        if (ttsCoordinator.isReady) return true
+        return withTimeoutOrNull(timeoutMs) {
+            while (!ttsCoordinator.isReady && !serviceDestroyed) delay(25)
+            ttsCoordinator.isReady
+        } ?: false
+    }
 
-        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(id: String?) {}
-            override fun onDone(id: String?) {
-                if (id == utteranceId && continuation.isActive) {
-                    continuation.resume(Unit)
-                }
+    private fun outputLocaleFor(language: String): Locale = when (language) {
+        "zh-CN" -> Locale.SIMPLIFIED_CHINESE
+        "en-US" -> Locale.US
+        "ja-JP" -> Locale.JAPANESE
+        "ko-KR" -> Locale.KOREAN
+        "es-ES" -> Locale("es", "ES")
+        "fr-FR" -> Locale.FRENCH
+        else -> Locale.US
+    }
+
+    private fun speak(text: String, useOutputLocale: Boolean = false) {
+        if (text.isBlank() || !ttsCoordinator.isReady) return
+        ttsCoordinator.speak(text, if (useOutputLocale) outputLocale else systemLocale)
+    }
+
+    private suspend fun speakAndWait(text: String, useOutputLocale: Boolean = false) {
+        if (text.isBlank() || (!ttsCoordinator.isReady && !awaitTtsReady(TTS_INITIALIZATION_TIMEOUT_MS))) return
+        suspendCancellableCoroutine<Unit> { continuation ->
+            var utteranceId: String? = null
+            continuation.invokeOnCancellation {
+                utteranceId?.let(ttsCoordinator::cancelUtterance)
             }
-            override fun onError(id: String?) {
-                if (id == utteranceId && continuation.isActive) {
-                    continuation.resume(Unit)
-                }
+            utteranceId = ttsCoordinator.speakAndWait(
+                text = text,
+                locale = if (useOutputLocale) outputLocale else systemLocale,
+            ) {
+                if (continuation.isActive) continuation.resume(Unit)
             }
-        })
+            if (utteranceId == null && continuation.isActive) continuation.resume(Unit)
+        }
+    }
 
-        // 根据需要切换语言
-        tts?.setLanguage(if (useOutputLocale) outputLocale else systemLocale)
-        Log.d(TAG, "Speaking (wait): $text (locale: ${if (useOutputLocale) outputLocale else systemLocale})")
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+    private fun logTtsEvent(event: TtsEvent) {
+        when (event) {
+            is TtsEvent.InitStarted -> Log.i(TAG, "TTS initializing package=${event.packageName}")
+            is TtsEvent.InitStatus -> Log.i(TAG, "TTS init status=${event.status} package=${event.packageName}")
+            is TtsEvent.InitTimedOut -> Log.w(TAG, "TTS init timeout package=${event.packageName}")
+            is TtsEvent.CandidateRejected -> Log.w(TAG, "TTS candidate rejected package=${event.packageName} reason=${event.reason}")
+            is TtsEvent.LanguageAvailability -> Log.i(
+                TAG,
+                "TTS language availability package=${event.packageName} locale=${event.locale} result=${event.result} available=${event.result >= TtsStatus.AVAILABLE}",
+            )
+            is TtsEvent.Selected -> Log.i(TAG, "TTS selected package=${event.packageName}")
+            TtsEvent.Unavailable -> Unit
+            is TtsEvent.SpeakEnqueue -> {
+                Log.i(TAG, "TTS speak enqueue result=${event.result} package=${event.packageName}")
+                if (event.result != TtsStatus.SUCCESS) Log.e(TAG, "TTS speak enqueue failed package=${event.packageName}")
+            }
+            is TtsEvent.UtteranceTerminal -> when (event.outcome) {
+                TtsUtteranceOutcome.DONE -> Log.i(TAG, "TTS utterance done package=${event.packageName}")
+                TtsUtteranceOutcome.ERROR -> Log.e(TAG, "TTS utterance error package=${event.packageName}")
+                TtsUtteranceOutcome.TIMEOUT -> Log.w(TAG, "TTS utterance timeout package=${event.packageName}")
+                TtsUtteranceOutcome.ENQUEUE_ERROR -> Unit
+                TtsUtteranceOutcome.CANCELLED -> Log.i(TAG, "TTS utterance cancelled package=${event.packageName}")
+            }
+        }
     }
 
     private fun getLocalizedString(key: String): String {

@@ -1,15 +1,23 @@
 package com.smartview.glassai.ui.navigation
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -18,6 +26,11 @@ import androidx.navigation.compose.rememberNavController
 import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.smartview.glassai.R
+import com.smartview.glassai.services.voice.ACTION_EXECUTE_VOICE_ACTION
+import com.smartview.glassai.services.voice.EXTRA_VOICE_ACTION_ID
+import com.smartview.glassai.services.voice.EXTRA_VOICE_COMMAND_ID
+import com.smartview.glassai.services.voice.VoiceActionDispatcher
+import com.smartview.glassai.services.voice.parseVoiceActionId
 import com.smartview.glassai.ui.screens.*
 import com.smartview.glassai.ui.theme.Primary
 import com.smartview.glassai.viewmodels.WearablesViewModel
@@ -32,9 +45,15 @@ sealed class Screen(val route: String) {
     object Records : Screen("records")
     object Gallery : Screen("gallery")
     object LiveStream : Screen("live_stream")
+    object WordLearn : Screen("word_learn")
     object RTMPStream : Screen("rtmp_stream")
     object QuickVisionMode : Screen("quick_vision_mode")
     object LiveAIMode : Screen("live_ai_mode")
+    object AlayaConnection : Screen("alaya_connection")
+}
+
+internal fun navigateToAlayaConnection(navigate: (String) -> Unit) {
+    navigate(Screen.AlayaConnection.route)
 }
 
 sealed class BottomNavItem(
@@ -55,6 +74,57 @@ fun TurboMetaNavigation(
     onRequestWearablesPermission: suspend (Permission) -> PermissionStatus
 ) {
     val navController = rememberNavController()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val voiceActionDispatcher = remember(context) {
+        VoiceActionDispatcher.getInstance(context.applicationContext)
+    }
+    val wakeWordNavigationController = remember(navController, voiceActionDispatcher) {
+        WakeWordNavigationController(voiceActionDispatcher) { route ->
+            navController.navigate(route) {
+                launchSingleTop = true
+            }
+        }
+    }
+    var voiceActionReceiverReady by remember { mutableStateOf(false) }
+
+    DisposableEffect(context, lifecycleOwner, wakeWordNavigationController) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action != ACTION_EXECUTE_VOICE_ACTION) return
+                val action = parseVoiceActionId(intent.getStringExtra(EXTRA_VOICE_ACTION_ID)) ?: return
+                val commandId = intent.getStringExtra(EXTRA_VOICE_COMMAND_ID) ?: return
+                if (voiceActionDispatcher.acceptApplicationScopedBroadcast(action, commandId) ==
+                    com.smartview.glassai.services.voice.DispatchResult.DeliveryPending
+                ) {
+                    wakeWordNavigationController.onPendingAction()
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(ACTION_EXECUTE_VOICE_ACTION),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        wakeWordNavigationController.activate()
+        voiceActionReceiverReady = true
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> wakeWordNavigationController.onResume()
+                Lifecycle.Event.ON_PAUSE,
+                Lifecycle.Event.ON_STOP,
+                -> wakeWordNavigationController.onPause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
+        onDispose {
+            wakeWordNavigationController.dispose()
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
+            context.unregisterReceiver(receiver)
+        }
+    }
 
     val bottomNavItems = listOf(
         BottomNavItem.Home,
@@ -106,7 +176,15 @@ fun TurboMetaNavigation(
         NavHost(
             navController = navController,
             startDestination = Screen.Home.route,
-            modifier = Modifier.padding(paddingValues)
+            modifier = Modifier
+                .padding(paddingValues)
+                .then(
+                    if (voiceActionReceiverReady) {
+                        Modifier.voiceActionRouteTestTag(VoiceActionRouteTestTags.RECEIVER_READY)
+                    } else {
+                        Modifier
+                    },
+                )
         ) {
             composable(Screen.Home.route) {
                 HomeScreen(
@@ -191,6 +269,9 @@ fun TurboMetaNavigation(
                     },
                     onNavigateToLiveAIMode = {
                         navController.navigate(Screen.LiveAIMode.route)
+                    },
+                    onNavigateToAlayaConnection = {
+                        navigateToAlayaConnection(navController::navigate)
                     }
                 )
             }
@@ -220,6 +301,14 @@ fun TurboMetaNavigation(
                 )
             }
 
+            composable(Screen.WordLearn.route) {
+                WordLearnComingSoonScreen(
+                    onBackClick = {
+                        navController.popBackStack()
+                    }
+                )
+            }
+
             composable(Screen.RTMPStream.route) {
                 RTMPStreamingScreen(
                     onBackClick = {
@@ -241,6 +330,12 @@ fun TurboMetaNavigation(
                     onBackClick = {
                         navController.popBackStack()
                     }
+                )
+            }
+
+            composable(Screen.AlayaConnection.route) {
+                AlayaConnectionScreen(
+                    onBackClick = { navController.popBackStack() },
                 )
             }
         }

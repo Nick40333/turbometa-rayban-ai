@@ -12,6 +12,27 @@
     <string name="lean_eat">LeanEat</string>
     <string name="settings">Settings</string>
     <string name="vision_recognition">Vision</string>
+    <string name="voice_shortcuts_title">Custom voice shortcuts</string>
+    <string name="voice_shortcuts_empty">No custom voice shortcuts yet</string>
+    <string name="voice_shortcuts_phrase">Voice phrase</string>
+    <string name="voice_shortcuts_action">Action</string>
+    <string name="voice_shortcuts_save">Save shortcut</string>
+    <string name="voice_shortcuts_delete">Delete shortcut</string>
+    <string name="voice_action_quick_vision">Quick Vision</string>
+    <string name="voice_action_live_ai">Live AI</string>
+    <string name="voice_action_lean_eat">LeanEat</string>
+    <string name="voice_action_word_learn">WordLearn</string>
+    <string name="voice_action_live_stream">Live Stream</string>
+    <string name="voice_action_unlock_required">Unlock your phone to open this shortcut</string>
+    <string name="voice_action_ready_channel">Voice shortcuts</string>
+    <string name="voice_action_ready_title">Voice shortcut ready</string>
+    <string name="voice_action_ready_message">Tap to open the requested feature</string>
+    <string name="voice_action_notification_permission_denied">Notifications are off. Voice shortcuts will stay pending until you return to the app.</string>
+    <string name="wakeword_notification_title">Voice assistant active</string>
+    <string name="wakeword_notification_listening">Listening for 小乐</string>
+    <string name="wakeword_notification_stop">Stop</string>
+    <string name="word_learn_title">WordLearn</string>
+    <string name="word_learn_coming_soon">Word learning is coming soon</string>
 
     <!-- Home Screen -->
     <string name="home_welcome">Welcome to TurboMeta</string>
@@ -33,7 +54,7 @@
     <string name="feature_liveai_title">Live AI</string>
     <string name="feature_liveai_subtitle">Real-time AI Conversation</string>
     <string name="feature_quickvision_title">Quick Vision</string>
-    <string name="feature_quickvision_subtitle">Say \"Jarvis\" to Identify</string>
+    <string name="feature_quickvision_subtitle">Ask the voice assistant to analyze what you see</string>
     <string name="feature_translate_title">Real-time Translation</string>
     <string name="feature_translate_subtitle">Coming Soon</string>
     <string name="feature_leaneat_title">LeanEat</string>
@@ -173,6 +194,24 @@
     <string name="settings_about">About</string>
     <string name="settings_version">App Version</string>
     <string name="settings_sdk_version">SDK Version</string>
+    <string name="alaya_connection">Alaya Connection</string>
+    <string name="alaya_connection_title">Alaya Connection</string>
+    <string name="alaya_scan_qr">Scan QR code</string>
+    <string name="alaya_scan_prompt">Point the camera at an Alaya pairing QR code</string>
+    <string name="alaya_payload_label">Pairing content</string>
+    <string name="alaya_payload_hint">Paste or enter the QR code content</string>
+    <string name="alaya_paste_and_connect">Paste and connect</string>
+    <string name="alaya_binding">Connecting…</string>
+    <string name="alaya_disconnected">Not connected</string>
+    <string name="alaya_connected_summary">Connected · %1$s</string>
+    <string name="alaya_disconnect">Disconnect</string>
+    <string name="alaya_disconnect_confirm_title">Disconnect Alaya?</string>
+    <string name="alaya_disconnect_confirm_message">This removes the saved Alaya connection from this device.</string>
+    <string name="alaya_error_invalid_qr">The pairing QR code is invalid.</string>
+    <string name="alaya_error_transport_policy">This pairing address is not allowed by the current transport policy.</string>
+    <string name="alaya_error_network">Unable to reach Alaya. Check the network and try again.</string>
+    <string name="alaya_error_rejected">The pairing code was rejected. Generate a new QR code and try again.</string>
+    <string name="alaya_error_storage">Unable to save the connection. Try again.</string>
     <string name="api_configuration">API Configuration</string>
     <string name="api_key">API Key</string>
     <string name="not_configured">Not configured</string>
@@ -183,6 +222,9 @@
     <string name="vision_model">Vision Model</string>
     <string name="select_vision_model">Select Vision Model</string>
     <string name="search_models">Search models…</string>
+    <string name="custom_model_id">Custom model ID</string>
+    <string name="custom_model_id_hint">Enter a model ID available in the selected region</string>
+    <string name="use_custom_model">Use this model</string>
     <string name="vision_capable_only">Vision capable only</string>
     <string name="output_language">Output Language</string>
     <string name="select_language">Select Language</string>
@@ -297,22 +339,16 @@
     <string name="apikey_get_openrouter">Get key from OpenRouter</string>
     <string name="apikey_get_google">Get key from Google AI Studio</string>
 
-    <!-- Picovoice / Quick Vision -->
+    <!-- Wake word / Quick Vision -->
     <string name="settings_quickvision">Quick Vision</string>
-    <string name="settings_picovoice">Picovoice Wake Word</string>
-    <string name="picovoice_accesskey">Picovoice Access Key</string>
-    <string name="picovoice_accesskey_hint">Enter your Picovoice Access Key</string>
-    <string name="picovoice_enabled">Wake Word Enabled</string>
-    <string name="picovoice_disabled">Wake Word Disabled</string>
-    <string name="picovoice_start">Start Listening</string>
-    <string name="picovoice_stop">Stop Listening</string>
-    <string name="picovoice_get_key">Get free key from Picovoice Console</string>
-    <string name="picovoice_description">Say \"Jarvis\" to trigger Quick Vision image recognition</string>
-    <string name="picovoice_not_configured">Access Key not configured</string>
-    <string name="picovoice_configured">Access Key configured</string>
     <string name="wakeword_detection">Wake Word Detection</string>
-    <string name="wakeword_enabled_desc">Say "Jarvis" to trigger Quick Vision</string>
+    <string name="wakeword_enabled">Wake Word Enabled</string>
+    <string name="wakeword_disabled">Wake Word Disabled</string>
+    <string name="wakeword_enabled_desc">Say \"小乐\" to start the voice assistant</string>
     <string name="wakeword_disabled_desc">Wake word detection is off</string>
+    <string name="wakeword_starting_desc">Starting wake word listening…</string>
+    <string name="wakeword_paused_live_ai_desc">Paused while Live AI is using the microphone</string>
+    <string name="wakeword_unavailable_desc">Wake word detection is enabled but not currently listening</string>
     <string name="background_running">Background Running</string>
     <string name="background_running_desc">Allow app to run in background</string>
 

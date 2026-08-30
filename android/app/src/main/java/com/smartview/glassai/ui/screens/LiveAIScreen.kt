@@ -36,6 +36,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.smartview.glassai.R
+import com.smartview.glassai.ui.navigation.VoiceActionRouteTestTags
+import com.smartview.glassai.ui.navigation.voiceActionRouteTestTag
 import com.smartview.glassai.managers.BluetoothAudioManager
 import com.smartview.glassai.models.ConversationMessage
 import com.smartview.glassai.models.MessageRole
@@ -114,7 +116,11 @@ fun LiveAIScreen(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .voiceActionRouteTestTag(VoiceActionRouteTestTags.LIVE_AI),
+    ) {
         // Video stream background (like iOS)
         currentFrame?.let { frame ->
             Image(

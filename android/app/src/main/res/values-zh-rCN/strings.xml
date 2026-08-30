@@ -12,6 +12,27 @@
     <string name="lean_eat">LeanEat</string>
     <string name="settings">设置</string>
     <string name="vision_recognition">视觉识别</string>
+    <string name="voice_shortcuts_title">自定义语音快捷指令</string>
+    <string name="voice_shortcuts_empty">暂无自定义语音快捷指令</string>
+    <string name="voice_shortcuts_phrase">语音短语</string>
+    <string name="voice_shortcuts_action">动作</string>
+    <string name="voice_shortcuts_save">保存快捷指令</string>
+    <string name="voice_shortcuts_delete">删除快捷指令</string>
+    <string name="voice_action_quick_vision">快速识图</string>
+    <string name="voice_action_live_ai">实时对话</string>
+    <string name="voice_action_lean_eat">食物记录</string>
+    <string name="voice_action_word_learn">单词学习</string>
+    <string name="voice_action_live_stream">直播</string>
+    <string name="voice_action_unlock_required">请解锁手机以打开此快捷功能</string>
+    <string name="voice_action_ready_channel">语音快捷功能</string>
+    <string name="voice_action_ready_title">语音快捷功能已就绪</string>
+    <string name="voice_action_ready_message">点按以打开请求的功能</string>
+    <string name="voice_action_notification_permission_denied">通知权限已关闭，语音快捷功能会保留到您返回应用时再打开。</string>
+    <string name="wakeword_notification_title">语音助手运行中</string>
+    <string name="wakeword_notification_listening">正在等待“小乐”</string>
+    <string name="wakeword_notification_stop">停止</string>
+    <string name="word_learn_title">单词学习</string>
+    <string name="word_learn_coming_soon">单词学习功能即将推出</string>
 
     <!-- Home Screen -->
     <string name="home_welcome">欢迎使用 TurboMeta</string>
@@ -171,6 +192,24 @@
     <string name="settings_about">关于</string>
     <string name="settings_version">应用版本</string>
     <string name="settings_sdk_version">SDK 版本</string>
+    <string name="alaya_connection">Alaya 连接</string>
+    <string name="alaya_connection_title">Alaya 连接</string>
+    <string name="alaya_scan_qr">扫描二维码</string>
+    <string name="alaya_scan_prompt">将相机对准 Alaya 配对二维码</string>
+    <string name="alaya_payload_label">配对内容</string>
+    <string name="alaya_payload_hint">粘贴或输入二维码内容</string>
+    <string name="alaya_paste_and_connect">粘贴并连接</string>
+    <string name="alaya_binding">连接中…</string>
+    <string name="alaya_disconnected">未连接</string>
+    <string name="alaya_connected_summary">已连接 · %1$s</string>
+    <string name="alaya_disconnect">解除连接</string>
+    <string name="alaya_disconnect_confirm_title">解除 Alaya 连接？</string>
+    <string name="alaya_disconnect_confirm_message">这会移除此设备中已保存的 Alaya 连接。</string>
+    <string name="alaya_error_invalid_qr">二维码无效。</string>
+    <string name="alaya_error_transport_policy">当前传输策略不允许此配对地址。</string>
+    <string name="alaya_error_network">无法连接到 Alaya，请检查网络后重试。</string>
+    <string name="alaya_error_rejected">配对码被拒绝，请生成新的二维码后重试。</string>
+    <string name="alaya_error_storage">无法保存连接，请重试。</string>
     <string name="api_configuration">API配置</string>
     <string name="api_key">API密钥</string>
     <string name="not_configured">未配置</string>
@@ -181,6 +220,9 @@
     <string name="vision_model">视觉模型</string>
     <string name="select_vision_model">选择视觉模型</string>
     <string name="search_models">搜索模型…</string>
+    <string name="custom_model_id">自定义模型 ID</string>
+    <string name="custom_model_id_hint">请输入当前服务区域可用的模型 ID</string>
+    <string name="use_custom_model">使用此模型</string>
     <string name="vision_capable_only">仅显示视觉模型</string>
     <string name="output_language">输出语言</string>
     <string name="select_language">选择语言</string>
@@ -295,26 +337,20 @@
     <string name="apikey_get_openrouter">前往 OpenRouter 获取</string>
     <string name="apikey_get_google">前往 Google AI Studio 获取</string>
 
-    <!-- Picovoice / Quick Vision -->
+    <!-- Wake word / Quick Vision -->
     <string name="settings_quickvision">快速识图</string>
-    <string name="settings_picovoice">Picovoice 唤醒词</string>
-    <string name="picovoice_accesskey">Picovoice Access Key</string>
-    <string name="picovoice_accesskey_hint">输入您的 Picovoice Access Key</string>
-    <string name="picovoice_enabled">唤醒词已启用</string>
-    <string name="picovoice_disabled">唤醒词已禁用</string>
-    <string name="picovoice_start">开始监听</string>
-    <string name="picovoice_stop">停止监听</string>
-    <string name="picovoice_get_key">从 Picovoice Console 获取免费密钥</string>
-    <string name="picovoice_description">说 \"Jarvis\" 触发快速识图</string>
-    <string name="picovoice_not_configured">Access Key 未配置</string>
-    <string name="picovoice_configured">Access Key 已配置</string>
     <string name="wakeword_detection">唤醒词检测</string>
-    <string name="wakeword_enabled_desc">说 \"Jarvis\" 触发快速识图</string>
+    <string name="wakeword_enabled">唤醒词已启用</string>
+    <string name="wakeword_disabled">唤醒词已禁用</string>
+    <string name="wakeword_enabled_desc">说“小乐”唤醒语音助手</string>
     <string name="wakeword_disabled_desc">唤醒词检测已关闭</string>
+    <string name="wakeword_starting_desc">正在启动唤醒词监听…</string>
+    <string name="wakeword_paused_live_ai_desc">Live AI 正在使用麦克风，唤醒监听已暂停</string>
+    <string name="wakeword_unavailable_desc">唤醒词检测已启用，但当前未在监听</string>
     <string name="background_running">后台运行</string>
     <string name="background_running_desc">允许应用在后台运行</string>
     <string name="feature_quickvision_title">快速识图</string>
-    <string name="feature_quickvision_subtitle">说 \"Jarvis\" 快速识图</string>
+    <string name="feature_quickvision_subtitle">可对语音助手说“看看这是什么”</string>
 
     <!-- Quick Vision Mode Settings -->
     <string name="quickvision_mode_settings">快速识图设置</string>

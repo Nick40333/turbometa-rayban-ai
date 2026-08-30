@@ -23,6 +23,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.smartview.glassai.R
+import com.smartview.glassai.ui.navigation.VoiceActionRouteTestTags
+import com.smartview.glassai.ui.navigation.voiceActionRouteTestTag
 import com.smartview.glassai.models.FoodNutritionResponse
 import com.smartview.glassai.ui.components.*
 import com.smartview.glassai.ui.theme.*
@@ -48,6 +50,7 @@ fun LeanEatScreen(
     }
 
     Scaffold(
+        modifier = Modifier.voiceActionRouteTestTag(VoiceActionRouteTestTags.LEAN_EAT),
         topBar = {
             TopAppBar(
                 title = {

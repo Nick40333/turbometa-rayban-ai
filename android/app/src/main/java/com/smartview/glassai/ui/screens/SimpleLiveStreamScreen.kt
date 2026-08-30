@@ -27,6 +27,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.smartview.glassai.ui.theme.AppRadius
 import com.smartview.glassai.ui.theme.AppSpacing
+import com.smartview.glassai.ui.navigation.VoiceActionRouteTestTags
+import com.smartview.glassai.ui.navigation.voiceActionRouteTestTag
 import com.smartview.glassai.viewmodels.WearablesViewModel
 
 @Composable
@@ -59,6 +61,7 @@ fun SimpleLiveStreamScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .voiceActionRouteTestTag(VoiceActionRouteTestTags.LIVE_STREAM)
             .background(Color.Black)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },

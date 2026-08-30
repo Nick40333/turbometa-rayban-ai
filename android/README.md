@@ -20,9 +20,9 @@ Ray-Ban Meta 智能眼镜 AI 助手 Android 版本。
 
 ### Quick Vision | 快速识图
 - Take photos with glasses and get AI analysis
-- Wake word detection: Say "Jarvis" to trigger Quick Vision
+- Voice routing: **小乐 wakes the voice assistant**; ask it to analyze what you see to route into Quick Vision
 - 用眼镜拍照并获取 AI 分析
-- 唤醒词检测：说 "Jarvis" 触发快速识图
+- 语音路由：**小乐会唤醒语音助手**；再说“看看这是什么”等指令即可进入快速识图
 
 ### Multi-Provider Support | 多提供商支持
 - **Vision API**: Alibaba Dashscope / OpenRouter (Gemini, Claude, etc.)
@@ -46,35 +46,25 @@ Ray-Ban Meta 智能眼镜 AI 助手 Android 版本。
 
 ## ⚠️ Important Notes | 重要说明
 
-### Wake Word Detection (Picovoice) | 唤醒词检测
+### Offline Wake Word Detection | 离线唤醒词检测
 
-The wake word detection feature ("Jarvis") uses **Picovoice Porcupine**. To use this feature:
+The Android voice assistant includes the **小乐** wake word in the APK. Recognition runs entirely on the phone with the bundled bilingual model: it does not need an account, access key, custom model file, or network connection.
 
-唤醒词检测功能（"Jarvis"）使用 **Picovoice Porcupine**。使用此功能需要：
+Android 语音助手内置 **小乐** 唤醒词。识别使用随应用发布的中英双语模型，完全在手机本地运行；不需要账号、Access Key、自定义模型文件或网络连接。
 
-1. **Register at Picovoice Console | 注册 Picovoice 账号**
-   - Go to https://console.picovoice.ai/
-   - Create a free account
-   - 访问 https://console.picovoice.ai/
-   - 创建免费账号
+#### Enable and use | 启用与使用
 
-2. **Get Access Key | 获取 Access Key**
-   - After registration, get your Access Key from the console
-   - 注册后，从控制台获取 Access Key
+1. In **Settings → Quick Vision**, turn on **Wake word detection**. / 在**设置 → 快速识图**中打开**唤醒词检测**。
+2. Grant the microphone permission when Android asks. The service cannot listen without it. / Android 请求时授予麦克风权限；没有该权限服务无法监听。
+3. Keep the foreground notification visible while listening. Say **小乐** to start the voice assistant, then speak a command such as “看看这是什么”. / 监听期间请保留前台服务通知；说出 **小乐** 唤醒语音助手，再说“看看这是什么”等指令。
+4. Turn the switch off, or use the notification action, to stop microphone listening. / 关闭开关或使用通知操作即可停止麦克风监听。
 
-3. **Configure in App | 在 App 中配置**
-   - Go to Settings → Quick Vision → Picovoice Access Key
-   - Enter your Access Key
-   - 进入 设置 → 快速识图 → Picovoice Access Key
-   - 输入你的 Access Key
+#### Background, privacy, and power | 后台、隐私与功耗
 
-4. **⚠️ Microphone Always On | 麦克风常开**
-   - Wake word detection requires the microphone to be always listening
-   - This runs as a foreground service with a notification
-   - Battery optimization should be disabled for best performance
-   - 唤醒词检测需要麦克风一直处于监听状态
-   - 这会作为前台服务运行，并显示通知
-   - 建议关闭电池优化以获得最佳体验
+- Listening uses the **phone microphone**, not the glasses microphone. It remains a foreground microphone service while the app is foregrounded, backgrounded, or the screen is locked, as long as Android permits it. / 监听使用**手机麦克风**，不是眼镜麦克风。在 Android 允许时，即使应用在后台或屏幕锁定，前台麦克风服务也会保持运行。
+- Android displays a persistent foreground notification while the microphone is active. This is intentional and makes ongoing microphone use visible. / 麦克风启用时 Android 会持续显示前台服务通知；这是为了明确提示持续的麦克风使用。
+- Offline recognition means audio is processed locally by the wake-word model. When a spoken command is routed to Quick Vision, the configured vision provider may process or receive the captured image according to its settings. / 离线识别意味着唤醒词音频仅由本地模型处理；语音指令被路由到快速识图后，仍会按应用中配置的视觉服务商设置处理或发送拍摄的图像。
+- Continuous microphone use consumes battery. On ColorOS/OPPO devices, allow the app to run in the background and exclude it from battery optimization if the system stops listening; firmware policy can still limit background operation. / 持续使用麦克风会消耗电量。ColorOS/OPPO 设备如停止监听，请允许应用后台运行并将其排除在电池优化之外；系统固件策略仍可能限制后台运行。
 
 ### Google Gemini Live | Google Gemini Live
 
@@ -123,10 +113,8 @@ The wake word detection feature ("Jarvis") uses **Picovoice Porcupine**. To use 
 #### New Features | 新功能
 
 - **Wake Word Detection | 唤醒词检测**
-  - Say "Jarvis" to trigger Quick Vision without touching the phone
-  - Powered by Picovoice Porcupine
-  - 说 "Jarvis" 触发快速识图，无需触摸手机
-  - 基于 Picovoice Porcupine
+  - Offline wake-word entry for the voice assistant and command router
+  - 支持通过离线唤醒词进入语音助手与指令路由
 
 - **Vision Model Selection | 视觉模型选择**
   - Choose from multiple vision models
@@ -188,32 +176,50 @@ The wake word detection feature ("Jarvis") uses **Picovoice Porcupine**. To use 
 3. **Google AI Studio** (for Gemini Live)
    - Get API Key: https://aistudio.google.com/apikey
 
-4. **Picovoice** (for Wake Word Detection)
-   - Get Access Key: https://console.picovoice.ai/
-
 ---
 
 ## Requirements | 要求
 
-- Android 8.0 (API 26) or higher
+- Android 12 (API 31) or higher
 - Ray-Ban Meta glasses paired via Meta View app
-- Android 8.0 (API 26) 或更高版本
+- Android 12（API 31）或更高版本
 - 通过 Meta View 应用配对的 Ray-Ban Meta 眼镜
 
 ---
 
 ## Build | 构建
 
+Run commands from `android/` with JDK 17 installed and `JAVA_HOME` pointing to that JDK. / 请在 `android/` 目录中执行命令，并安装 JDK 17、将 `JAVA_HOME` 指向该 JDK。
+
 ```bash
-# Debug build
+# macOS/Linux: debug build
 ./gradlew assembleDebug
 
-# Release build
+# macOS/Linux: release build
 ./gradlew assembleRelease
-
-# Install to device
-./gradlew installDebug
 ```
+
+```powershell
+# Windows: debug build
+.\gradlew.bat assembleDebug
+
+# Windows: release build
+.\gradlew.bat assembleRelease
+```
+
+### Offline wake-word verification | 离线唤醒词验证
+
+From `android/`, use the checked-in Gradle wrapper to run the complete wake-word verification before distributing a debug APK:
+
+```powershell
+.\gradlew.bat verifyWakeWordAssets testDebugUnitTest connectedDebugAndroidTest assembleDebug --no-daemon --no-configuration-cache
+```
+
+```bash
+./gradlew verifyWakeWordAssets testDebugUnitTest connectedDebugAndroidTest assembleDebug --no-daemon --no-configuration-cache
+```
+
+`connectedDebugAndroidTest` requires an authorized Android device. The universal debug APK is produced at `app/build/outputs/apk/debug/app-universal-debug.apk`; the arm64 build is `app/build/outputs/apk/debug/app-arm64-v8a-debug.apk`.
 
 ---
 

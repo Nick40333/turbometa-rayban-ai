@@ -1,5 +1,7 @@
 package com.smartview.glassai.ui.screens
 
+import android.app.Activity
+import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,6 +37,8 @@ import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.smartview.glassai.R
+import com.smartview.glassai.ui.navigation.VoiceActionRouteTestTags
+import com.smartview.glassai.ui.navigation.voiceActionRouteTestTag
 import com.smartview.glassai.ui.theme.*
 import com.smartview.glassai.utils.APIKeyManager
 import com.smartview.glassai.viewmodels.WearablesViewModel
@@ -52,6 +56,7 @@ fun HomeScreen(
     onNavigateToRTMPStream: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val activity = context as? Activity
     val uriHandler = LocalUriHandler.current
     val scope = rememberCoroutineScope()
     val apiKeyManager = remember { APIKeyManager.getInstance(context) }
@@ -165,7 +170,11 @@ fun HomeScreen(
                 Button(
                     onClick = {
                         showDeviceNotConnectedDialog = false
-                        wearablesViewModel.startDeviceSearch()
+                        if (activity != null) {
+                            wearablesViewModel.startDeviceSearch(activity)
+                        } else {
+                            Toast.makeText(context, "无法获取当前页面，请重启 TurboMeta 后重试", Toast.LENGTH_LONG).show()
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Primary)
                 ) {
@@ -214,6 +223,7 @@ fun HomeScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .voiceActionRouteTestTag(VoiceActionRouteTestTags.HOME)
             .background(
                 Brush.linearGradient(
                     colors = listOf(
@@ -253,8 +263,20 @@ fun HomeScreen(
             // Device Connection Card
             DeviceStatusCard(
                 connectionState = connectionState,
-                onConnect = { wearablesViewModel.startDeviceSearch() },
-                onDisconnect = { wearablesViewModel.disconnect() },
+                onConnect = {
+                    if (activity != null) {
+                        wearablesViewModel.startDeviceSearch(activity)
+                    } else {
+                        Toast.makeText(context, "无法获取当前页面，请重启 TurboMeta 后重试", Toast.LENGTH_LONG).show()
+                    }
+                },
+                onDisconnect = {
+                    if (activity != null) {
+                        wearablesViewModel.disconnect(activity)
+                    } else {
+                        Toast.makeText(context, "无法获取当前页面，请重启 TurboMeta 后重试", Toast.LENGTH_LONG).show()
+                    }
+                },
                 modifier = Modifier.padding(horizontal = AppSpacing.large)
             )
 

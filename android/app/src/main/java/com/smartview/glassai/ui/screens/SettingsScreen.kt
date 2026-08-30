@@ -1,9 +1,10 @@
 package com.smartview.glassai.ui.screens
 
 import android.Manifest
-import android.app.ActivityManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -37,7 +38,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.smartview.glassai.R
+import com.smartview.glassai.alaya.EncryptedAlayaConnectionStore
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import com.smartview.glassai.managers.AlibabaEndpoint
@@ -46,13 +51,26 @@ import com.smartview.glassai.managers.APIProvider
 import com.smartview.glassai.managers.AppLanguage
 import com.smartview.glassai.managers.LiveAIProvider
 import com.smartview.glassai.managers.OpenRouterModel
-import com.smartview.glassai.services.PorcupineWakeWordService
+import com.smartview.glassai.services.WakeWordService
+import com.smartview.glassai.services.voice.DataStoreVoiceShortcutStore
+import com.smartview.glassai.services.voice.VoiceActionId
+import com.smartview.glassai.services.voice.normalizeVoicePhrase
+import com.smartview.glassai.services.wakeword.WakeWordListeningStatus
+import com.smartview.glassai.services.wakeword.WakeWordSettingsState
+import com.smartview.glassai.services.wakeword.WAKE_WORD_ENABLED_KEY
+import com.smartview.glassai.services.wakeword.WAKE_WORD_PREFS_NAME
+import com.smartview.glassai.services.wakeword.WAKE_WORD_STATUS_KEY
 import com.smartview.glassai.ui.components.*
 import com.smartview.glassai.ui.theme.*
 import com.smartview.glassai.utils.AIModel
 import com.smartview.glassai.utils.OutputLanguage
 import com.smartview.glassai.utils.StreamQuality
 import com.smartview.glassai.viewmodels.SettingsViewModel
+import kotlinx.coroutines.launch
+
+internal fun settingsAlayaConnectionOnClick(onAlayaConnectionClick: () -> Unit): () -> Unit = {
+    onAlayaConnectionClick()
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -61,9 +79,34 @@ fun SettingsScreen(
     onBackClick: () -> Unit,
     onNavigateToRecords: () -> Unit,
     onNavigateToQuickVisionMode: () -> Unit = {},
-    onNavigateToLiveAIMode: () -> Unit = {}
+    onNavigateToLiveAIMode: () -> Unit = {},
+    onNavigateToAlayaConnection: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    fun alayaConnectionSummary(): String = try {
+        EncryptedAlayaConnectionStore(context).credentials()?.deviceName?.let { deviceName ->
+            context.getString(R.string.alaya_connected_summary, deviceName)
+        } ?: context.getString(R.string.alaya_disconnected)
+    } catch (_: Exception) {
+        context.getString(R.string.alaya_disconnected)
+    }
+    var alayaConnectionSummary by remember(context) { mutableStateOf(alayaConnectionSummary()) }
+    DisposableEffect(context, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                alayaConnectionSummary = alayaConnectionSummary()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val voiceShortcutStore = remember(context) { DataStoreVoiceShortcutStore(context) }
+    val customVoiceShortcuts by voiceShortcutStore.observe().collectAsState(initial = emptyList())
+    val voiceShortcutScope = rememberCoroutineScope()
+    var customShortcutPhrase by remember { mutableStateOf("") }
+    var customShortcutAction by remember { mutableStateOf(VoiceActionId.QUICK_VISION) }
+    var isVoiceActionMenuExpanded by remember { mutableStateOf(false) }
 
     // Provider states
     val visionProvider by viewModel.visionProvider.collectAsState()
@@ -101,43 +144,80 @@ fun SettingsScreen(
     val isLoadingModels by viewModel.isLoadingModels.collectAsState()
     val modelsError by viewModel.modelsError.collectAsState()
 
-    // Picovoice states
-    var hasPicovoiceKey by remember { mutableStateOf(PorcupineWakeWordService.hasAccessKey(context)) }
-    var showPicovoiceDialog by remember { mutableStateOf(false) }
-    var isWakeWordEnabled by remember { mutableStateOf(isServiceRunning(context, PorcupineWakeWordService::class.java)) }
+    val wakeWordPrefs = remember {
+        context.getSharedPreferences(WAKE_WORD_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    fun readWakeWordSettingsState() = WakeWordSettingsState(
+        desiredEnabled = wakeWordPrefs.getBoolean(WAKE_WORD_ENABLED_KEY, false),
+        actualStatus = WakeWordListeningStatus.fromStored(wakeWordPrefs.getString(WAKE_WORD_STATUS_KEY, null)),
+    )
+    var wakeWordSettingsState by remember {
+        mutableStateOf(
+            WakeWordSettingsState(
+                desiredEnabled = false,
+                actualStatus = WakeWordListeningStatus.STOPPED,
+            ),
+        )
+    }
     var pendingWakeWordEnable by remember { mutableStateOf(false) }
 
-    // Permission launcher for microphone
-    val microphonePermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        if (isGranted) {
-            // Permission granted, start the service
-            val intent = Intent(context, PorcupineWakeWordService::class.java).apply {
-                action = PorcupineWakeWordService.ACTION_START
+    fun startWakeWordService() {
+        wakeWordPrefs.edit()
+            .putBoolean(WAKE_WORD_ENABLED_KEY, true)
+            .putString(WAKE_WORD_STATUS_KEY, WakeWordListeningStatus.STARTING.name)
+            .apply()
+        wakeWordSettingsState = readWakeWordSettingsState()
+        try {
+            val intent = Intent(context, WakeWordService::class.java).apply {
+                action = WakeWordService.ACTION_START
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
                 context.startService(intent)
             }
-            isWakeWordEnabled = true
-            Toast.makeText(context, context.getString(R.string.picovoice_enabled), Toast.LENGTH_SHORT).show()
-        } else {
+        } catch (error: IllegalStateException) {
+            wakeWordPrefs.edit()
+                .putString(WAKE_WORD_STATUS_KEY, WakeWordListeningStatus.STOPPED.name)
+                .apply()
+            wakeWordSettingsState = readWakeWordSettingsState()
+            Toast.makeText(context, context.getString(R.string.wakeword_unavailable_desc), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // Permission launcher for microphone
+    val microphonePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted && pendingWakeWordEnable) {
+            startWakeWordService()
+        } else if (!isGranted) {
             Toast.makeText(context, context.getString(R.string.permission_microphone), Toast.LENGTH_LONG).show()
         }
         pendingWakeWordEnable = false
     }
 
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(receiverContext: Context?, intent: Intent?) {
+                if (intent?.action == WakeWordService.ACTION_LISTENING_STATUS_CHANGED) {
+                    wakeWordSettingsState = readWakeWordSettingsState()
+                }
+            }
+        }
+        val filter = IntentFilter(WakeWordService.ACTION_LISTENING_STATUS_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            context.registerReceiver(receiver, filter)
+        }
+        wakeWordSettingsState = readWakeWordSettingsState()
+        onDispose { context.unregisterReceiver(receiver) }
+    }
+
     // Function to toggle wake word service
     fun toggleWakeWordService(enabled: Boolean) {
         if (enabled) {
-            // Check if access key is configured
-            if (!PorcupineWakeWordService.hasAccessKey(context)) {
-                Toast.makeText(context, context.getString(R.string.picovoice_not_configured), Toast.LENGTH_SHORT).show()
-                showPicovoiceDialog = true
-                return
-            }
             // Check microphone permission
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 // Request permission
@@ -145,25 +225,19 @@ fun SettingsScreen(
                 microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 return
             }
-            // Start the service
-            val intent = Intent(context, PorcupineWakeWordService::class.java).apply {
-                action = PorcupineWakeWordService.ACTION_START
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-            isWakeWordEnabled = true
-            Toast.makeText(context, context.getString(R.string.picovoice_enabled), Toast.LENGTH_SHORT).show()
+            startWakeWordService()
         } else {
             // Stop the service
-            val intent = Intent(context, PorcupineWakeWordService::class.java).apply {
-                action = PorcupineWakeWordService.ACTION_STOP
+            val intent = Intent(context, WakeWordService::class.java).apply {
+                action = WakeWordService.ACTION_STOP
             }
             context.startService(intent)
-            isWakeWordEnabled = false
-            Toast.makeText(context, context.getString(R.string.picovoice_disabled), Toast.LENGTH_SHORT).show()
+            wakeWordPrefs.edit()
+                .putBoolean(WAKE_WORD_ENABLED_KEY, false)
+                .putString(WAKE_WORD_STATUS_KEY, WakeWordListeningStatus.STOPPED.name)
+                .apply()
+            wakeWordSettingsState = readWakeWordSettingsState()
+            Toast.makeText(context, context.getString(R.string.wakeword_disabled), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -312,7 +386,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Quick Vision / Picovoice Section
+            // Quick Vision and wake-word section
             SettingsSection(title = stringResource(R.string.settings_quickvision)) {
                 // Quick Vision Mode Settings
                 SettingsItem(
@@ -328,25 +402,17 @@ fun SettingsScreen(
                 SettingsToggleItem(
                     icon = Icons.Default.RecordVoiceOver,
                     title = stringResource(R.string.wakeword_detection),
-                    subtitle = if (isWakeWordEnabled)
-                        stringResource(R.string.wakeword_enabled_desc)
-                    else
-                        stringResource(R.string.wakeword_disabled_desc),
-                    checked = isWakeWordEnabled,
+                    subtitle = when {
+                        !wakeWordSettingsState.desiredEnabled -> stringResource(R.string.wakeword_disabled_desc)
+                        wakeWordSettingsState.isActivelyListening -> stringResource(R.string.wakeword_enabled_desc)
+                        wakeWordSettingsState.actualStatus == WakeWordListeningStatus.STARTING ->
+                            stringResource(R.string.wakeword_starting_desc)
+                        wakeWordSettingsState.actualStatus == WakeWordListeningStatus.PAUSED_FOR_LIVE_AI ->
+                            stringResource(R.string.wakeword_paused_live_ai_desc)
+                        else -> stringResource(R.string.wakeword_unavailable_desc)
+                    },
+                    checked = wakeWordSettingsState.desiredEnabled,
                     onCheckedChange = { toggleWakeWordService(it) }
-                )
-
-                HorizontalDivider(modifier = Modifier.padding(horizontal = AppSpacing.medium))
-
-                SettingsItem(
-                    icon = Icons.Default.Key,
-                    title = stringResource(R.string.picovoice_accesskey),
-                    subtitle = if (hasPicovoiceKey)
-                        stringResource(R.string.picovoice_configured)
-                    else
-                        stringResource(R.string.picovoice_not_configured),
-                    subtitleColor = if (hasPicovoiceKey) Success else Error,
-                    onClick = { showPicovoiceDialog = true }
                 )
 
                 HorizontalDivider(modifier = Modifier.padding(horizontal = AppSpacing.medium))
@@ -363,6 +429,109 @@ fun SettingsScreen(
                         }
                     }
                 )
+            }
+
+            SettingsSection(title = stringResource(R.string.voice_shortcuts_title)) {
+                if (customVoiceShortcuts.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.voice_shortcuts_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                        modifier = Modifier.padding(AppSpacing.medium),
+                    )
+                } else {
+                    customVoiceShortcuts.forEach { shortcut ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    start = AppSpacing.medium,
+                                    top = AppSpacing.small,
+                                    end = AppSpacing.small,
+                                    bottom = AppSpacing.small,
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(shortcut.phrase, style = MaterialTheme.typography.bodyLarge)
+                                Text(
+                                    text = voiceActionLabel(shortcut.action),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                                )
+                            }
+                            IconButton(
+                                onClick = { voiceShortcutScope.launch { voiceShortcutStore.delete(shortcut.phrase) } },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = stringResource(R.string.voice_shortcuts_delete),
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = AppSpacing.medium))
+                }
+
+                Column(modifier = Modifier.padding(AppSpacing.medium)) {
+                    OutlinedTextField(
+                        value = customShortcutPhrase,
+                        onValueChange = { customShortcutPhrase = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(R.string.voice_shortcuts_phrase)) },
+                        singleLine = true,
+                    )
+
+                    Spacer(modifier = Modifier.height(AppSpacing.small))
+
+                    ExposedDropdownMenuBox(
+                        expanded = isVoiceActionMenuExpanded,
+                        onExpandedChange = { isVoiceActionMenuExpanded = it },
+                    ) {
+                        OutlinedTextField(
+                            value = voiceActionLabel(customShortcutAction),
+                            onValueChange = {},
+                            readOnly = true,
+                            modifier = Modifier
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                .fillMaxWidth(),
+                            label = { Text(stringResource(R.string.voice_shortcuts_action)) },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(isVoiceActionMenuExpanded) },
+                            singleLine = true,
+                        )
+                        ExposedDropdownMenu(
+                            expanded = isVoiceActionMenuExpanded,
+                            onDismissRequest = { isVoiceActionMenuExpanded = false },
+                        ) {
+                            VoiceActionId.entries.forEach { action ->
+                                DropdownMenuItem(
+                                    text = { Text(voiceActionLabel(action)) },
+                                    onClick = {
+                                        customShortcutAction = action
+                                        isVoiceActionMenuExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(AppSpacing.small))
+
+                    Button(
+                        onClick = {
+                            voiceShortcutScope.launch {
+                                voiceShortcutStore.save(customShortcutPhrase, customShortcutAction)
+                                customShortcutPhrase = ""
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = normalizeVoicePhrase(customShortcutPhrase).isNotBlank(),
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null)
+                        Spacer(modifier = Modifier.width(AppSpacing.small))
+                        Text(stringResource(R.string.voice_shortcuts_save))
+                    }
+                }
             }
 
             // AI Settings Section
@@ -392,6 +561,16 @@ fun SettingsScreen(
                     title = stringResource(R.string.video_quality),
                     subtitle = stringResource(viewModel.getSelectedQuality().displayNameResId),
                     onClick = { viewModel.showQualityDialog() }
+                )
+            }
+
+            // Data Section
+            SettingsSection(title = stringResource(R.string.alaya_connection)) {
+                SettingsItem(
+                    icon = Icons.Default.QrCodeScanner,
+                    title = stringResource(R.string.alaya_connection),
+                    subtitle = alayaConnectionSummary,
+                    onClick = settingsAlayaConnectionOnClick(onNavigateToAlayaConnection),
                 )
             }
 
@@ -535,19 +714,6 @@ fun SettingsScreen(
         )
     }
 
-    // Picovoice Dialog
-    if (showPicovoiceDialog) {
-        PicovoiceKeyDialog(
-            currentKey = PorcupineWakeWordService.getAccessKey(context) ?: "",
-            onSave = { key ->
-                PorcupineWakeWordService.saveAccessKey(context, key)
-                hasPicovoiceKey = PorcupineWakeWordService.hasAccessKey(context)
-                true
-            },
-            onDismiss = { showPicovoiceDialog = false }
-        )
-    }
-
     // Vision Model Selection Dialog
     if (showVisionModelDialog) {
         VisionModelSelectionDialog(
@@ -605,6 +771,15 @@ fun SettingsScreen(
             onDismiss = { viewModel.hideAppLanguageDialog() }
         )
     }
+}
+
+@Composable
+private fun voiceActionLabel(action: VoiceActionId): String = when (action) {
+    VoiceActionId.QUICK_VISION -> stringResource(R.string.voice_action_quick_vision)
+    VoiceActionId.LIVE_AI -> stringResource(R.string.voice_action_live_ai)
+    VoiceActionId.LEAN_EAT -> stringResource(R.string.voice_action_lean_eat)
+    VoiceActionId.WORD_LEARN -> stringResource(R.string.voice_action_word_learn)
+    VoiceActionId.LIVE_STREAM -> stringResource(R.string.voice_action_live_stream)
 }
 
 @Composable
@@ -823,86 +998,6 @@ private fun ApiKeyDialog(
     )
 }
 
-@Composable
-private fun PicovoiceKeyDialog(
-    currentKey: String,
-    onSave: (String) -> Boolean,
-    onDismiss: () -> Unit
-) {
-    val context = LocalContext.current
-    var accessKey by remember { mutableStateOf(currentKey) }
-    var isVisible by remember { mutableStateOf(false) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(text = stringResource(R.string.picovoice_accesskey), fontWeight = FontWeight.SemiBold)
-        },
-        text = {
-            Column {
-                Text(
-                    text = stringResource(R.string.picovoice_description),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
-                )
-
-                Spacer(modifier = Modifier.height(AppSpacing.medium))
-
-                OutlinedTextField(
-                    value = accessKey,
-                    onValueChange = { accessKey = it },
-                    label = { Text(stringResource(R.string.picovoice_accesskey_hint)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    visualTransformation = if (isVisible) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    trailingIcon = {
-                        IconButton(onClick = { isVisible = !isVisible }) {
-                            Icon(
-                                imageVector = if (isVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = "Toggle visibility"
-                            )
-                        }
-                    },
-                    singleLine = true
-                )
-
-                Spacer(modifier = Modifier.height(AppSpacing.small))
-
-                TextButton(
-                    onClick = {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://console.picovoice.ai/"))
-                        context.startActivity(intent)
-                    }
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(stringResource(R.string.picovoice_get_key))
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    if (onSave(accessKey)) {
-                        onDismiss()
-                    }
-                }
-            ) {
-                Text(stringResource(R.string.save))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.cancel))
-            }
-        }
-    )
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VisionModelSelectionDialog(
@@ -919,6 +1014,7 @@ private fun VisionModelSelectionDialog(
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var showVisionOnly by remember { mutableStateOf(true) }
+    var customModelId by remember(selectedModel) { mutableStateOf(selectedModel) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -929,8 +1025,22 @@ private fun VisionModelSelectionDialog(
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 if (visionProvider == APIProvider.ALIBABA) {
-                    // Alibaba models - static list
-                    LazyColumn {
+                    OutlinedTextField(
+                        value = customModelId,
+                        onValueChange = { customModelId = it },
+                        label = { Text(stringResource(R.string.custom_model_id)) },
+                        supportingText = { Text(stringResource(R.string.custom_model_id_hint)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    TextButton(
+                        onClick = { onSelect(customModelId.trim()) },
+                        enabled = customModelId.isNotBlank(),
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text(stringResource(R.string.use_custom_model))
+                    }
+                    LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
                         items(alibabaModels) { model ->
                             Row(
                                 modifier = Modifier
@@ -1300,16 +1410,4 @@ private fun SettingsToggleItem(
             )
         )
     }
-}
-
-// Helper function to check if a service is running
-private fun isServiceRunning(context: Context, serviceClass: Class<*>): Boolean {
-    val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-    @Suppress("DEPRECATION")
-    for (service in manager.getRunningServices(Int.MAX_VALUE)) {
-        if (serviceClass.name == service.service.className) {
-            return true
-        }
-    }
-    return false
 }
