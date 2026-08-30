@@ -10,6 +10,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -64,6 +65,51 @@ class AlayaOwnedHttpClientTest {
         withTimeout(1_000) { bind.join() }
 
         assertTrue(bind.isCancelled)
+    }
+
+    @Test
+    fun `pairing owned client rejects redirects without contacting the target`() = runBlocking {
+        val redirectTarget = MockWebServer()
+        redirectTarget.start()
+        redirectTarget.enqueue(
+            MockResponse().setBody(
+                """{"device_token":"test-only","instance_id":"test-instance","device_name":"test-device","created_at":1788000000000}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(307)
+                .setHeader("Location", redirectTarget.url("/redirect-target")),
+        )
+        val ownedClient = AlayaOwnedHttpClient()
+
+        try {
+            val result = AlayaPairingClient(ownedClient.client).bind(
+                PairingTarget(server.url("/"), "test-code"),
+                "test-device",
+            )
+
+            assertEquals(0, redirectTarget.requestCount)
+            assertEquals(
+                PairingFailure.SERVER,
+                (result.exceptionOrNull() as PairingException).reason,
+            )
+        } finally {
+            ownedClient.clear()
+            redirectTarget.shutdown()
+        }
+    }
+
+    @Test
+    fun `pairing owned client disables ordinary and ssl redirects`() {
+        val ownedClient = AlayaOwnedHttpClient()
+
+        try {
+            assertFalse(ownedClient.client.followRedirects)
+            assertFalse(ownedClient.client.followSslRedirects)
+        } finally {
+            ownedClient.clear()
+        }
     }
 
     private class RecordingStore : AlayaConnectionStore {

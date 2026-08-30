@@ -56,6 +56,19 @@ class AlayaPairingTest {
         }
     }
 
+    @Test fun `debug policy rejects hostnames containing private ipv4 labels`() {
+        listOf(
+            "10.1.2.3.example.com",
+            "127.0.0.1.example.com",
+            "192.168.1.1.example.com",
+        ).forEach { host ->
+            assertTransportRejected(
+                "http://$host/pair?code=x",
+                AlayaTransportPolicy.LOCAL_DEBUG,
+            )
+        }
+    }
+
     @Test fun `rejects missing code and unsupported scheme`() {
         assertMalformed("https://gw.example.com/pair")
         assertMalformed("ftp://gw.example.com/pair?code=x")
@@ -126,7 +139,11 @@ class AlayaPairingTest {
     }
 
     private fun assertTransportRejected(raw: String) {
-        val exception = runCatching { AlayaPairingParser.parse(raw) }.exceptionOrNull()
+        assertTransportRejected(raw, AlayaTransportPolicy.RELEASE_SECURE)
+    }
+
+    private fun assertTransportRejected(raw: String, transportPolicy: AlayaTransportPolicy) {
+        val exception = runCatching { AlayaPairingParser.parse(raw, transportPolicy) }.exceptionOrNull()
         assertEquals(PairingInputFailure.TRANSPORT_POLICY, (exception as PairingInputException).reason)
     }
 }

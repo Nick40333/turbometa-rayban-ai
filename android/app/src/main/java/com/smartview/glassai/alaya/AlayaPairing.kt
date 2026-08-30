@@ -67,8 +67,12 @@ object AlayaPairingParser {
 
     private fun isPrivateCleartextHost(host: String): Boolean {
         if (host.equals("localhost", ignoreCase = true)) return true
-        val octets = host.split('.').mapNotNull(String::toIntOrNull)
-        if (octets.size != 4 || octets.any { it !in 0..255 }) return false
+        val labels = host.split('.')
+        if (labels.size != 4 || labels.any { label -> label.isEmpty() || label.any { it !in '0'..'9' } }) {
+            return false
+        }
+        val octets = labels.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it !in 0..255 }) return false
         return octets[0] == 10 ||
             octets[0] == 127 ||
             (octets[0] == 172 && octets[1] in 16..31) ||
